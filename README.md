@@ -102,8 +102,8 @@ lanpipe/
 │   ├── lib.rs                # Library exports for in-process integration testing
 │   ├── cli.rs                # clap definitions, mode resolution & usage validation
 │   ├── error.rs              # Typed AppError -> HTTP status & JSON error envelope
-│   ├── state.rs              # AppState, ServerEvent & Origin allowlist
-│   ├── auth/                 # OsRng capability token, HMAC cookies & security middleware
+│   ├── state.rs              # Shared AppState & ServerEvent broadcast channel
+│   ├── auth/                 # OsRng token, HMAC cookies, PeerStore, OriginPolicy & middleware
 │   ├── net/                  # LAN interface scoring, stderr QR renderer & diagnostics
 │   ├── server/               # Axum router, panic isolation & axum-server lifecycle
 │   └── lifecycle/            # TTL/idle watchdogs, signal handling & 5s graceful drain
