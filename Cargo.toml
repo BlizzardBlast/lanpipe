@@ -1,0 +1,82 @@
+[package]
+name = "lanpipe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["BlizzardBlast"]
+description = "Zero-install, session-scoped LAN workspace for resumable file transfers, live CLI pipes, scratchpad, and authenticated localhost previews"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/BlizzardBlast/lanpipe"
+keywords = ["lan", "cli", "file-transfer", "qr", "proxy"]
+categories = ["command-line-utilities", "network-programming"]
+
+[features]
+default = []
+dev-no-web = []
+
+[dependencies]
+# Async runtime & HTTP server
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["catch-panic", "trace", "set-header"] }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+
+# CLI, terminal & QR
+clap = { version = "4.6", features = ["derive", "env"] }
+humantime = "2"
+bytesize = "2"
+qr2term = "0.3"
+
+# Networking & Discovery
+if-addrs = "0.16"
+
+# Security, Auth & TLS
+rand = "0.9"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+zeroize = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
+# Serialization & state
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+uuid = { version = "1", features = ["v7"] }
+dashmap = "6"
+parking_lot = "0.12"
+fs2 = "0.4"
+
+# Errors & Logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "rustls-tls", "stream"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+print_stdout = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

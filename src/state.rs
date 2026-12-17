@@ -1,0 +1,111 @@
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+use serde::Serialize;
+use tokio::sync::{Semaphore, broadcast};
+use uuid::Uuid;
+
+use crate::auth::{AuthService, OriginPolicy};
+use crate::cli::SessionConfig;
+use crate::lifecycle::LifecycleCoordinator;
+use crate::net::interfaces::NetworkState;
+
+pub const MAX_CONCURRENT_TRANSFERS: usize = 8;
+pub const EVENTS_CHANNEL_CAPACITY: usize = 256;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyStatus {
+    pub name: String,
+    #[serde(skip_serializing)]
+    pub upstream_host: String,
+    pub upstream_port: u16,
+    pub lan_port: u16,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum ServerEvent {
+    SessionClosing {
+        reason: String,
+        grace_ms: u64,
+    },
+    ProxyHealth {
+        name: String,
+        lan_port: u16,
+        online: bool,
+    },
+}
+
+pub struct AppState {
+    pub session_id: Uuid,
+    pub config: SessionConfig,
+    pub auth: AuthService,
+    pub network: NetworkState,
+    pub origin_policy: OriginPolicy,
+    pub proxies: RwLock<Vec<ProxyStatus>>,
+    pub events: broadcast::Sender<ServerEvent>,
+    pub transfer_permits: Arc<Semaphore>,
+    pub lifecycle: LifecycleCoordinator,
+}
+
+impl AppState {
+    pub fn new(config: SessionConfig) -> Result<Arc<Self>, std::io::Error> {
+        let auth = AuthService::generate()?;
+        let network = NetworkState::discover(config.bind_ip);
+        let origin_policy = OriginPolicy::new(config.tls, network.allowed_hosts().to_vec());
+        let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
+        let lifecycle = LifecycleCoordinator::new(events.clone());
+
+        Ok(Arc::new(Self {
+            session_id: Uuid::now_v7(),
+            config,
+            auth,
+            network,
+            origin_policy,
+            proxies: RwLock::new(Vec::new()),
+            events,
+            transfer_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS)),
+            lifecycle,
+        }))
+    }
+
+    pub fn register_bound_port(&self, port: u16) {
+        self.origin_policy.register_bound_port(port);
+    }
+
+    pub fn set_mdns_host(&self, host: Option<String>) {
+        self.origin_policy.set_mdns_host(host);
+    }
+
+    #[must_use]
+    pub fn remaining_upload_bytes(&self) -> u64 {
+        self.config.max_upload_bytes
+    }
+
+    /// Strict RFC 6454 Origin verification (`SEC-4`).
+    #[must_use]
+    pub fn is_origin_allowed(&self, origin: &str) -> bool {
+        self.origin_policy.is_allowed(origin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::Cli;
+
+    #[test]
+    fn app_state_wires_origin_policy_from_network_state() {
+        let cli = Cli::try_parse_from(["lanpipe", "--bind", "127.0.0.1"]).unwrap();
+        let cfg = cli.resolve_config(true).unwrap();
+        let state = AppState::new(cfg).unwrap();
+        state.register_bound_port(49152);
+
+        assert!(state.is_origin_allowed("http://127.0.0.1:49152"));
+        assert!(state.is_origin_allowed("http://localhost:49152"));
+        assert!(!state.is_origin_allowed("https://evil.example"));
+    }
+}
