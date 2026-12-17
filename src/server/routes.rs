@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
-use axum::extract::{Extension, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 
 use crate::auth::AuthenticatedPeer;
 use crate::cli::{Capabilities, ConflictPolicy, MAX_SCRATCHPAD_ITEM_BYTES, PrimaryTab};
-use crate::error::{AppError, escape_html, unauthorized_html_response};
+use crate::error::{AppError, unauthorized_html_response};
 use crate::state::{AppState, ProxyStatus};
+use crate::transfer::download::serve_file;
+use crate::transfer::zip_stream::serve_directory_zip;
+use crate::transfer::{ReceivedFileRecord, ResourceDescriptor, ResourceKind};
 
 #[derive(Debug, Deserialize)]
 pub struct JoinQuery {
@@ -41,6 +44,12 @@ struct SessionResponse {
     capabilities: Capabilities,
     limits: SessionLimits,
     proxies: Vec<ProxyStatus>,
+}
+
+#[derive(Debug, Serialize)]
+struct FilesListResponse {
+    shared: Vec<ResourceDescriptor>,
+    received: Vec<ReceivedFileRecord>,
 }
 
 pub async fn healthz() -> Response {
@@ -88,34 +97,6 @@ pub async fn join(
     response
 }
 
-pub async fn root_placeholder(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some(peer) = state.auth.verify_cookie_headers(&headers) else {
-        return unauthorized_html_response(
-            "Scan the QR code shown in the host terminal to join this session.",
-        );
-    };
-
-    state.lifecycle.touch_activity();
-
-    let html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>lanpipe</title></head>\
-         <body style=\"font-family:system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem\">\
-         <h1>lanpipe</h1><p>Connected as {} ({}).</p>\
-         <p>Session API available at <code>/api/session</code>.</p></body></html>",
-        escape_html(&peer.peer_label),
-        escape_html(&peer.peer_id)
-    );
-
-    let mut response = (StatusCode::OK, html).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    response
-}
-
 pub async fn get_session(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedPeer(peer)): Extension<AuthenticatedPeer>,
@@ -149,6 +130,34 @@ pub async fn get_session(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+pub async fn list_files(State(state): State<Arc<AppState>>) -> Response {
+    let shared = state.resources.list_descriptors();
+    let received = state.received_files.read().clone();
+    let mut response = json_ok(&FilesListResponse { shared, received });
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn download_file(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let Some(entry) = state.resources.get(&id) else {
+        return Err(AppError::NotFound(
+            "Requested resource not found.".to_owned(),
+        ));
+    };
+
+    match entry.kind {
+        ResourceKind::File => serve_file(&state, entry, &method, &headers).await,
+        ResourceKind::Directory => serve_directory_zip(&state, entry, &method).await,
+    }
 }
 
 pub async fn api_not_found() -> AppError {

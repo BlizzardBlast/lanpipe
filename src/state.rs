@@ -9,6 +9,8 @@ use crate::auth::{AuthService, OriginPolicy};
 use crate::cli::SessionConfig;
 use crate::lifecycle::LifecycleCoordinator;
 use crate::net::interfaces::NetworkState;
+use crate::scratchpad::{ScratchItem, ScratchpadStore};
+use crate::transfer::{ReceivedFileRecord, ResourceRegistry};
 
 pub const MAX_CONCURRENT_TRANSFERS: usize = 8;
 pub const EVENTS_CHANNEL_CAPACITY: usize = 256;
@@ -26,6 +28,15 @@ pub struct ProxyStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum ServerEvent {
+    ScratchpadAdded {
+        item: ScratchItem,
+    },
+    ScratchpadDeleted {
+        id: String,
+    },
+    FilesUpdated {
+        received: ReceivedFileRecord,
+    },
     SessionClosing {
         reason: String,
         grace_ms: u64,
@@ -43,6 +54,9 @@ pub struct AppState {
     pub auth: AuthService,
     pub network: NetworkState,
     pub origin_policy: OriginPolicy,
+    pub resources: ResourceRegistry,
+    pub received_files: RwLock<Vec<ReceivedFileRecord>>,
+    pub scratchpad: Option<ScratchpadStore>,
     pub proxies: RwLock<Vec<ProxyStatus>>,
     pub events: broadcast::Sender<ServerEvent>,
     pub transfer_permits: Arc<Semaphore>,
@@ -54,6 +68,8 @@ impl AppState {
         let auth = AuthService::generate()?;
         let network = NetworkState::discover(config.bind_ip);
         let origin_policy = OriginPolicy::new(config.tls, network.allowed_hosts().to_vec());
+        let resources = ResourceRegistry::from_paths(&config.send_paths)?;
+        let scratchpad = config.capabilities.scratchpad.then(ScratchpadStore::new);
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         let lifecycle = LifecycleCoordinator::new(events.clone());
 
@@ -63,6 +79,9 @@ impl AppState {
             auth,
             network,
             origin_policy,
+            resources,
+            received_files: RwLock::new(Vec::new()),
+            scratchpad,
             proxies: RwLock::new(Vec::new()),
             events,
             transfer_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS)),

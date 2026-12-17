@@ -33,24 +33,25 @@ With one terminal command, `lanpipe` spawns an ephemeral, capability-secured loc
 
 ---
 
-## Quick Start (Current Milestone: M0)
+## Quick Start (Current Milestone: M1)
 
-> **Status:** Milestone **M0** (Foundation, LAN NIC discovery, terminal QR, capability-token → HMAC cookie auth, `Origin`/`--read-only` guards, `/api/session`, and bounded graceful lifecycle) is complete. See the [Roadmap](#milestone-roadmap) below for upcoming milestones.
+> **Status:** Milestones **M0** and **M1** (Foundation, Embedded Preact/TypeScript SPA via `rust-embed`, HTTP `Range` downloads, streaming folder ZIPs via `async_zip`, and real-time volatile Scratchpad over `/ws`) are complete. See the [Roadmap](#milestone-roadmap) below for upcoming milestones.
 
 ### Prerequisites
 
 * Rust toolchain `1.88.0` or newer (Edition 2024)
+* Node.js `20+` and npm (to build the embedded `web/` SPA, or pass `--features dev-no-web` for backend-only compilation)
 
 ### Build & Run
 
 ```bash
-# Build from source
-cargo build
+# 1. Build the embedded SPA once
+cd web && npm ci && npm run build && cd ..
 
-# Start an ephemeral session (prints QR code & join URL strictly to stderr)
-cargo run -- --ttl 15m
+# 2. Build & share files/folders (prints QR code & join URL strictly to stderr)
+cargo run -- ./report.pdf ./project-folder --ttl 15m
 
-# Read-only mode with explicit bind address and no QR
+# Scratchpad-only room with read-only lock and no QR
 cargo run -- --read-only --bind 127.0.0.1 --port 8080 --no-qr
 
 # Script-friendly quiet mode (emits only the join URL to stderr)
@@ -92,11 +93,13 @@ OPTIONS:
 lanpipe/
 ├── AGENTS.md                 # Architectural invariants, coding standards & verification gates
 ├── Cargo.toml                # Rust crate manifest (Edition 2024, MSRV 1.88)
+├── build.rs                  # Verifies web/dist/index.html (respects dev-no-web feature)
 ├── CONTRIBUTING.md           # Contribution workflow & standards
 ├── LICENSE                   # MIT License
 ├── SECURITY.md               # Security policy & threat posture
 ├── .github/                  # CI workflows, PR & issue templates
 ├── docs/                     # Complete design specification (PRD, SRS, Architecture, API, ADRs)
+├── web/                      # Preact + TypeScript + Vite embedded SPA (< 100 KiB gzipped)
 ├── src/
 │   ├── main.rs               # CLI entrypoint, Tokio runtime, signal & stdio wiring
 │   ├── lib.rs                # Library exports for in-process integration testing
@@ -105,10 +108,13 @@ lanpipe/
 │   ├── state.rs              # Shared AppState & ServerEvent broadcast channel
 │   ├── auth/                 # OsRng token, HMAC cookies, PeerStore, OriginPolicy & middleware
 │   ├── net/                  # LAN interface scoring, stderr QR renderer & diagnostics
-│   ├── server/               # Axum router, panic isolation & axum-server lifecycle
+│   ├── transfer/             # Opaque ResourceRegistry, HTTP Range download & streaming ZIP
+│   ├── scratchpad/           # Volatile memory-bounded note store
+│   ├── server/               # Axum router, rust-embed assets, WebSocket hub & server lifecycle
 │   └── lifecycle/            # TTL/idle watchdogs, signal handling & 5s graceful drain
 └── tests/
-    └── auth_security.rs      # In-process HTTP, security header, lifecycle & CLI tests
+    ├── auth_security.rs          # Auth, security headers, Origin, read-only, lifecycle & CLI tests
+    └── m1_files_scratchpad_spa.rs # Range 206/416, streaming ZIP, Scratchpad WS & embedded SPA tests
 ```
 
 ---
@@ -118,7 +124,7 @@ lanpipe/
 | Milestone | Scope | Status |
 |---|---|---|
 | **M0** | Foundation, CLI parsing, LAN NIC scoring, QR (`stderr`), capability-token → HMAC cookie auth, `Origin`/`--read-only` guards, `/api/session`, graceful lifecycle | **Complete** |
-| **M1** | Embedded Preact/TypeScript SPA (`rust-embed`), Send files with HTTP `Range`, streaming folder ZIPs (`async_zip`), real-time Scratchpad (`/ws`) | Planned |
+| **M1** | Embedded Preact/TypeScript SPA (`rust-embed`), Send files with HTTP `Range`, streaming folder ZIPs (`async_zip`), real-time Scratchpad (`/ws`) | **Complete** |
 | **M2** | Resumable `tus` v1.0.0 uploads, strict `path_guard` traversal/symlink defense, upload quotas, `lanpipe recv` reverse pipe | Planned |
 | **M3** | Live CLI Pipe Out (`stdin` bounded ring buffer, non-blocking broadcast lag recovery, XSS-safe ANSI viewer) | Planned |
 | **M4** | Authenticated multi-port localhost reverse proxy (`--proxy`), WebSocket HMR, `--tls` (`rcgen`/`rustls`), `--mdns` | Planned |
@@ -133,7 +139,9 @@ Full design specifications live in [`docs/`](docs/README.md) and [`AGENTS.md`](A
 Before opening or updating a pull request, run all verification gates:
 
 ```bash
+cd web && npm ci && npm run typecheck && npm run test && npm run build && cd ..
 cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
 ```
