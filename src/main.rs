@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, IsTerminal, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
@@ -42,6 +44,47 @@ fn main() -> ExitCode {
 
     init_tracing(config.verbose);
 
+    if config.tls {
+        let stderr = io::stderr();
+        let mut handle = stderr.lock();
+        let _ = writeln!(
+            handle,
+            "error: --tls / --tls-cert / --tls-key is not yet implemented in Milestone M0 (scheduled for Milestone M4)"
+        );
+        let _ = handle.flush();
+        return ExitCode::from(1);
+    }
+
+    // Perform synchronous OS interface discovery and TCP bind before entering Tokio worker threads.
+    let state = match AppState::new(config) {
+        Ok(state) => state,
+        Err(err) => {
+            let stderr = io::stderr();
+            let mut handle = stderr.lock();
+            let _ = writeln!(
+                handle,
+                "error: failed to initialize session security state: {err}"
+            );
+            let _ = handle.flush();
+            return ExitCode::from(1);
+        }
+    };
+
+    let (listener, local_addr) = match bind_tcp_listener(state.config.bind_ip, state.config.port) {
+        Ok(bound) => bound,
+        Err(err) => {
+            let stderr = io::stderr();
+            let mut handle = stderr.lock();
+            let _ = writeln!(
+                handle,
+                "error: failed to bind workspace listener on {}:{}: {err}",
+                state.config.bind_ip, state.config.port
+            );
+            let _ = handle.flush();
+            return ExitCode::from(1);
+        }
+    };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -55,7 +98,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(run_session(config)) {
+    match runtime.block_on(run_session(state, listener, local_addr)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let stderr = io::stderr();
@@ -83,17 +126,11 @@ fn init_tracing(verbose: bool) {
         .try_init();
 }
 
-async fn run_session(config: lanpipe::cli::SessionConfig) -> anyhow::Result<()> {
-    let state = AppState::new(config).context("failed to initialize session security state")?;
-
-    let (listener, local_addr) = bind_tcp_listener(state.config.bind_ip, state.config.port)
-        .with_context(|| {
-            format!(
-                "failed to bind workspace listener on {}:{}",
-                state.config.bind_ip, state.config.port
-            )
-        })?;
-
+async fn run_session(
+    state: Arc<AppState>,
+    listener: TcpListener,
+    local_addr: SocketAddr,
+) -> anyhow::Result<()> {
     let router = build_router(state.clone());
     let (_, server_task) = spawn_workspace_server(listener, router, state.clone())
         .context("failed to start workspace server")?;
@@ -117,7 +154,7 @@ async fn run_session(config: lanpipe::cli::SessionConfig) -> anyhow::Result<()> 
     )
     .context("failed to write startup banner to stderr")?;
 
-    check_wsl2_warning_stderr(state.network.candidates(), state.config.quiet);
+    check_wsl2_warning_stderr(state.network.candidates(), state.config.quiet).await;
     spawn_no_connection_watchdog(
         state.auth.clone(),
         state.lifecycle.clone(),

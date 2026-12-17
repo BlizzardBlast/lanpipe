@@ -150,7 +150,7 @@ pub fn unauthorized_html_response(message: &str) -> Response {
     response
 }
 
-fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

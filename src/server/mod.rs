@@ -4,6 +4,7 @@ use std::any::Any;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::middleware;
@@ -20,7 +21,15 @@ use crate::auth::middleware::{
 use crate::error::AppError;
 use crate::state::AppState;
 
+pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub fn build_router(state: Arc<AppState>) -> Router {
+    apply_global_layers(build_router_unwrapped(state))
+}
+
+/// Builds the workspace router without global panic/header layers (useful for composing
+/// extra test routes before calling [`apply_global_layers`] once).
+pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
         .route("/session", get(routes::get_session))
         .fallback(routes::api_not_found)
@@ -37,14 +46,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             require_auth_middleware,
         ));
 
-    let app = Router::new()
+    Router::new()
         .route("/healthz", get(routes::healthz))
         .route("/join", get(routes::join))
         .route("/", get(routes::root_placeholder))
         .nest("/api", api_router)
-        .with_state(state);
-
-    apply_global_layers(app)
+        .with_state(state)
 }
 
 /// Applies panic isolation (`NFR-5`) and security headers (`SEC-*`) to any workspace router.
@@ -85,7 +92,13 @@ pub fn spawn_workspace_server(
     let handle: Handle<SocketAddr> = Handle::new();
     state.lifecycle.register_server_handle(handle.clone());
 
-    let server = axum_server::from_tcp(listener)?.handle(handle);
+    let mut server = axum_server::from_tcp(listener)?
+        .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
+        .handle(handle);
+    server
+        .http_builder()
+        .http1()
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
     let task = tokio::spawn(async move { server.serve(router.into_make_service()).await });
 
     Ok((local_addr, task))

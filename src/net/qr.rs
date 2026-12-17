@@ -63,9 +63,10 @@ pub fn write_startup_banner<W: Write>(
         }
     )?;
 
+    let host = format_host_ip(active_ip);
     match active_iface_name {
-        Some(name) => writeln!(writer, "Interface: {name} ({active_ip}:{port})")?,
-        None => writeln!(writer, "Listening: {active_ip}:{port}")?,
+        Some(name) => writeln!(writer, "Interface: {name} ({host}:{port})")?,
+        None => writeln!(writer, "Listening: {host}:{port}")?,
     }
 
     if !config.tls {

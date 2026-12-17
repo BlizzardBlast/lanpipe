@@ -469,7 +469,12 @@ fn compute_max_upload_bytes(explicit: Option<u64>, drop_dir: Option<&std::path::
     while !probe.exists() {
         match probe.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
-            _ => break,
+            _ => {
+                if dir.is_relative() {
+                    probe = std::path::Path::new(".");
+                }
+                break;
+            }
         }
     }
 
@@ -547,5 +552,14 @@ mod tests {
             Cli::try_parse_from(["lanpipe", "./definitely-does-not-exist-lanpipe-test"]).unwrap();
         let err = cli.resolve_config(true).unwrap_err();
         assert!(err.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn relative_nonexistent_drop_dir_probes_current_disk_quota() {
+        let expected = compute_max_upload_bytes(None, Some(std::path::Path::new(".")));
+        let relative =
+            compute_max_upload_bytes(None, Some(std::path::Path::new("nonexistent_rel_drop_dir")));
+        assert_eq!(relative, expected);
+        assert!(relative > 0);
     }
 }

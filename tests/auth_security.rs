@@ -6,14 +6,17 @@ use std::time::Duration;
 use axum::Router;
 use axum::routing::get;
 use clap::Parser;
-use reqwest::header::{CACHE_CONTROL, COOKIE, LOCATION, ORIGIN, SET_COOKIE, USER_AGENT};
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE, USER_AGENT,
+};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 
 use lanpipe::cli::Cli;
 use lanpipe::lifecycle::ShutdownReason;
 use lanpipe::server::{
-    apply_global_layers, bind_tcp_listener, build_router, spawn_workspace_server,
+    apply_global_layers, bind_tcp_listener, build_router, build_router_unwrapped,
+    spawn_workspace_server,
 };
 use lanpipe::state::{AppState, ServerEvent};
 
@@ -229,7 +232,7 @@ async fn join_handshake_sets_hmac_cookie_and_serves_session_manifest() {
         .expect("auth root");
     assert_eq!(root_auth.status(), StatusCode::OK);
 
-    // /api/session returns full manifest
+    // /api/session returns full manifest with explicit JSON UTF-8 Content-Type and no-store
     let sess_resp = client
         .get(format!("{}/api/session", server.base_url()))
         .header(COOKIE, cookie_pair)
@@ -237,9 +240,27 @@ async fn join_handshake_sets_hmac_cookie_and_serves_session_manifest() {
         .await
         .expect("session manifest");
     assert_eq!(sess_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sess_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        sess_resp
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     assert_security_headers(sess_resp.headers());
 
     let manifest: Value = sess_resp.json().await.expect("session json");
+    let first_peer_id = manifest["peer_id"]
+        .as_str()
+        .expect("peer_id string")
+        .to_owned();
     assert_eq!(manifest["peer_label"], "iPhone Safari");
     assert_eq!(manifest["read_only"], false);
     assert_eq!(manifest["tls"], false);
@@ -250,6 +271,46 @@ async fn join_handshake_sets_hmac_cookie_and_serves_session_manifest() {
     assert_eq!(manifest["capabilities"]["scratchpad"], true);
     assert_eq!(manifest["limits"]["max_scratchpad_item_bytes"], 65536);
     assert_eq!(manifest["limits"]["on_conflict"], "rename");
+
+    // Re-visiting /join with existing valid cookie reuses the same peer_id without leaking entries
+    let rejoin = client
+        .get(&join_url)
+        .header(COOKIE, cookie_pair)
+        .send()
+        .await
+        .expect("rejoin");
+    assert_eq!(rejoin.status(), StatusCode::SEE_OTHER);
+    assert_eq!(server.state.auth.peer_count(), 1);
+    let refreshed_cookie = rejoin
+        .headers()
+        .get(SET_COOKIE)
+        .expect("refreshed cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let sess_again: Value = client
+        .get(format!("{}/api/session", server.base_url()))
+        .header(COOKIE, &refreshed_cookie)
+        .send()
+        .await
+        .expect("session after rejoin")
+        .json()
+        .await
+        .expect("session json");
+    assert_eq!(sess_again["peer_id"], first_peer_id);
+
+    // Multiple Cookie headers (RFC 9113 HTTP/2 split Cookie fields) authenticate cleanly
+    let multi_cookie_resp = client
+        .get(format!("{}/api/session", server.base_url()))
+        .header(COOKIE, "other_app_session=xyz")
+        .header(COOKIE, &refreshed_cookie)
+        .send()
+        .await
+        .expect("multi cookie request");
+    assert_eq!(multi_cookie_resp.status(), StatusCode::OK);
 
     server.shutdown().await;
 }
@@ -265,6 +326,13 @@ async fn forged_or_missing_cookie_returns_401_without_metadata_leak() {
         .await
         .expect("unauth api/session");
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
     let body: Value = unauth.json().await.expect("json error");
     assert_eq!(body["error"]["code"], "UNAUTHORIZED");
 
@@ -389,7 +457,7 @@ async fn panic_isolation_returns_500_json_and_keeps_server_alive() {
         panic!("simulated handler panic secret")
     }
     let panic_route: Router = Router::new().route("/test-panic", get(panicking_handler));
-    let router = apply_global_layers(build_router(Arc::clone(&state)).merge(panic_route));
+    let router = apply_global_layers(build_router_unwrapped(Arc::clone(&state)).merge(panic_route));
     let (addr, handle) = spawn_workspace_server(listener, router, Arc::clone(&state)).unwrap();
 
     let client = no_redirect_client();
@@ -483,6 +551,31 @@ async fn ttl_and_idle_trigger_graceful_shutdown_and_staging_cleanup() {
         !staging.exists(),
         ".lanpipe-staging must be wiped on teardown"
     );
+
+    // 3. ActiveTransferGuard delays idle shutdown until the transfer completes
+    let guarded_server = TestServer::start(&["--idle", "150ms"], true).await;
+    let guard = guarded_server.state.lifecycle.begin_transfer();
+    guarded_server
+        .state
+        .lifecycle
+        .spawn_watchdogs(None, guarded_server.state.config.idle);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        guarded_server.state.lifecycle.shutdown_reason().is_none(),
+        "idle timeout must not trigger while an active transfer guard is held"
+    );
+
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(3), guarded_server.handle)
+        .await
+        .expect("server exits after transfer completes and idle elapses")
+        .expect("join ok")
+        .expect("server ok");
+    assert_eq!(
+        guarded_server.state.lifecycle.shutdown_reason(),
+        Some(ShutdownReason::IdleTimeout)
+    );
 }
 
 #[test]
@@ -543,6 +636,17 @@ fn cli_binary_writes_zero_bytes_to_stdout_and_enforces_exit_codes() {
     let stderr_qr = String::from_utf8(qr_out.stderr).expect("utf8 stderr");
     assert!(stderr_qr.contains("Join URL:"));
     assert!(stderr_qr.contains('▀') || stderr_qr.contains('▄') || stderr_qr.contains('█'));
+
+    // --tls fails fast in M0 rather than serving cleartext HTTP under an https:// URL
+    let tls_out = Command::new(bin)
+        .args(["--bind", "127.0.0.1", "--port", "0", "--tls", "--pad"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run lanpipe --tls in m0");
+    assert_eq!(tls_out.status.code(), Some(1));
+    assert!(tls_out.stdout.is_empty());
+    let tls_stderr = String::from_utf8(tls_out.stderr).expect("utf8 stderr");
+    assert!(tls_stderr.contains("Milestone M4"));
 
     // Invalid CLI flag combinations must exit with code 2 and zero stdout
     for bad_args in [

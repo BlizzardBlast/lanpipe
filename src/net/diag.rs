@@ -56,13 +56,13 @@ pub fn emit_wsl2_warning_if_needed<W: Write>(
     Ok(false)
 }
 
-pub fn check_wsl2_warning_stderr(candidates: &[InterfaceCandidate], quiet: bool) {
+pub async fn check_wsl2_warning_stderr(candidates: &[InterfaceCandidate], quiet: bool) {
     if quiet {
         return;
     }
     #[cfg(target_os = "linux")]
     {
-        let proc_version = std::fs::read_to_string("/proc/version").ok();
+        let proc_version = tokio::fs::read_to_string("/proc/version").await.ok();
         let stderr = io::stderr();
         let mut handle = stderr.lock();
         let _ =

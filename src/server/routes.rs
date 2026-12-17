@@ -8,7 +8,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::auth::AuthenticatedPeer;
 use crate::cli::{Capabilities, ConflictPolicy, MAX_SCRATCHPAD_ITEM_BYTES, PrimaryTab};
-use crate::error::{AppError, unauthorized_html_response};
+use crate::error::{AppError, escape_html, unauthorized_html_response};
 use crate::state::{AppState, ProxyStatus};
 
 #[derive(Debug, Deserialize)]
@@ -64,10 +64,7 @@ pub async fn join(
         );
     }
 
-    let user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok());
-    let (peer, set_cookie) = state.auth.register_peer(user_agent, state.config.tls);
+    let (peer, set_cookie) = state.auth.join_or_refresh_peer(&headers, state.config.tls);
     state.lifecycle.touch_activity();
 
     tracing::info!(
@@ -92,8 +89,7 @@ pub async fn join(
 }
 
 pub async fn root_placeholder(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let cookie_header = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    let Some(peer) = cookie_header.and_then(|hdr| state.auth.verify_cookie_header(hdr)) else {
+    let Some(peer) = state.auth.verify_cookie_headers(&headers) else {
         return unauthorized_html_response(
             "Scan the QR code shown in the host terminal to join this session.",
         );
@@ -148,7 +144,11 @@ pub async fn get_session(
         proxies,
     };
 
-    json_ok(&payload)
+    let mut response = json_ok(&payload);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 pub async fn api_not_found() -> AppError {
@@ -169,19 +169,4 @@ fn json_ok<T: Serialize>(value: &T) -> Response {
             AppError::Internal(format!("failed to serialize JSON response: {err}")).into_response()
         }
     }
-}
-
-fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
-    out
 }

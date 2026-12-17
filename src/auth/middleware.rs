@@ -41,12 +41,7 @@ pub async fn require_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let cookie_header = request
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok());
-
-    let Some(peer) = cookie_header.and_then(|hdr| state.auth.verify_cookie_header(hdr)) else {
+    let Some(peer) = state.auth.verify_cookie_headers(request.headers()) else {
         return AppError::Unauthorized("Valid session cookie required.".to_owned()).into_response();
     };
 

@@ -25,6 +25,7 @@ pub struct NetworkState {
     candidates: Vec<InterfaceCandidate>,
     selected_idx: AtomicUsize,
     explicit_bind: Option<IpAddr>,
+    allowed_hosts: Vec<String>,
 }
 
 impl NetworkState {
@@ -39,29 +40,35 @@ impl NetworkState {
                 }],
                 IpAddr::V6(_) => Vec::new(),
             };
+            let allowed_hosts = compute_allowed_hosts(Some(bind_ip), &candidates);
             return Self {
                 candidates,
                 selected_idx: AtomicUsize::new(0),
                 explicit_bind: Some(bind_ip),
+                allowed_hosts,
             };
         }
 
         let raw = collect_os_interfaces();
         let default_route_ip = probe_default_route_ipv4();
         let candidates = rank_interfaces(&raw, default_route_ip);
+        let allowed_hosts = compute_allowed_hosts(None, &candidates);
 
         Self {
             candidates,
             selected_idx: AtomicUsize::new(0),
             explicit_bind: None,
+            allowed_hosts,
         }
     }
 
     pub fn from_candidates(candidates: Vec<InterfaceCandidate>) -> Self {
+        let allowed_hosts = compute_allowed_hosts(None, &candidates);
         Self {
             candidates,
             selected_idx: AtomicUsize::new(0),
             explicit_bind: None,
+            allowed_hosts,
         }
     }
 
@@ -96,27 +103,38 @@ impl NetworkState {
         self.candidates.get(next)
     }
 
-    pub fn allowed_hosts(&self) -> Vec<String> {
-        let mut hosts = vec![
+    pub fn allowed_hosts(&self) -> &[String] {
+        &self.allowed_hosts
+    }
+}
+
+fn compute_allowed_hosts(
+    explicit_bind: Option<IpAddr>,
+    candidates: &[InterfaceCandidate],
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let include_loopback = explicit_bind.is_none_or(|ip| ip.is_loopback());
+    if include_loopback {
+        hosts.extend([
             "127.0.0.1".to_owned(),
             "::1".to_owned(),
             "[::1]".to_owned(),
             "localhost".to_owned(),
-        ];
-        if let Some(ip) = self.explicit_bind {
-            let formatted = format_host_ip(ip);
-            if !hosts.contains(&formatted) {
-                hosts.push(formatted);
-            }
-        }
-        for c in &self.candidates {
-            let s = c.ip.to_string();
-            if !hosts.contains(&s) {
-                hosts.push(s);
-            }
-        }
-        hosts
+        ]);
     }
+    if let Some(ip) = explicit_bind {
+        let formatted = format_host_ip(ip);
+        if !hosts.contains(&formatted) {
+            hosts.push(formatted);
+        }
+    }
+    for c in candidates {
+        let s = c.ip.to_string();
+        if !hosts.contains(&s) {
+            hosts.push(s);
+        }
+    }
+    hosts
 }
 
 pub fn format_host_ip(ip: IpAddr) -> String {
@@ -441,5 +459,15 @@ mod tests {
             state.active_ip(),
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))
         );
+    }
+
+    #[test]
+    fn explicit_non_loopback_bind_excludes_loopback_from_allowed_hosts() {
+        let state = NetworkState::discover(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)));
+        assert_eq!(state.allowed_hosts(), &["192.168.1.42".to_owned()]);
+
+        let loopback = NetworkState::discover(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(loopback.allowed_hosts().iter().any(|h| h == "127.0.0.1"));
+        assert!(loopback.allowed_hosts().iter().any(|h| h == "localhost"));
     }
 }
