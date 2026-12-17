@@ -5,5 +5,7 @@ pub mod cli;
 pub mod error;
 pub mod lifecycle;
 pub mod net;
+pub mod scratchpad;
 pub mod server;
 pub mod state;
+pub mod transfer;

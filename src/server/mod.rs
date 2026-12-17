@@ -1,4 +1,6 @@
+pub mod assets;
 pub mod routes;
+pub mod ws;
 
 use std::any::Any;
 use std::io;
@@ -39,11 +41,26 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
 
     let api_router = Router::new()
         .route("/session", get(routes::get_session))
+        .route("/files", get(routes::list_files))
+        .route(
+            "/files/{id}",
+            get(routes::download_file).head(routes::download_file),
+        )
         .fallback(routes::api_not_found)
         .layer(middleware::from_fn_with_state(
             read_only,
             enforce_read_only_middleware,
         ))
+        .layer(middleware::from_fn_with_state(
+            origin_policy.clone(),
+            validate_origin_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            auth_state.clone(),
+            require_auth_middleware,
+        ));
+
+    let ws_route = get(ws::ws_upgrade)
         .layer(middleware::from_fn_with_state(
             origin_policy,
             validate_origin_middleware,
@@ -56,8 +73,10 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(routes::healthz))
         .route("/join", get(routes::join))
-        .route("/", get(routes::root_placeholder))
+        .route("/ws", ws_route)
         .nest("/api", api_router)
+        .route("/", get(assets::serve_spa_asset))
+        .fallback(assets::serve_spa_asset)
         .with_state(state)
 }
 
