@@ -21,6 +21,7 @@ use crate::auth::middleware::{
 };
 use crate::auth::{AuthMiddlewareState, OriginPolicy, ReadOnlyGuard};
 use crate::error::AppError;
+use crate::lifecycle::ShutdownReason;
 use crate::state::AppState;
 
 pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -108,4 +109,30 @@ pub fn spawn_workspace_server(
     let task = tokio::spawn(async move { server.serve(router.into_make_service()).await });
 
     Ok((local_addr, task))
+}
+
+/// Awaits the workspace server task and unconditionally cancels background tasks and runs
+/// bounded drain/staging cleanup (`NFR-6`) before propagating any server failure.
+pub async fn await_server_and_cleanup(
+    server_task: JoinHandle<io::Result<()>>,
+    state: &AppState,
+) -> io::Result<()> {
+    let outcome = match server_task.await {
+        Ok(res) => res,
+        Err(join_err) => Err(io::Error::other(format!(
+            "workspace server task panicked: {join_err}"
+        ))),
+    };
+
+    // Idempotent: preserves any existing shutdown reason (e.g., TtlExpired/IdleTimeout),
+    // while ensuring watchdogs are cancelled if the server exited unexpectedly.
+    state
+        .lifecycle
+        .initiate_shutdown(ShutdownReason::HostSignal);
+    state
+        .lifecycle
+        .drain_and_cleanup(state.config.drop_dir.as_deref())
+        .await;
+
+    outcome
 }

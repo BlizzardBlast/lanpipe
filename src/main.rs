@@ -13,7 +13,9 @@ use tracing_subscriber::EnvFilter;
 use lanpipe::cli::Cli;
 use lanpipe::net::diag::{check_wsl2_warning_stderr, spawn_no_connection_watchdog};
 use lanpipe::net::qr::{StartupBannerInfo, build_join_url, print_startup_banner_stderr};
-use lanpipe::server::{bind_tcp_listener, build_router, spawn_workspace_server};
+use lanpipe::server::{
+    await_server_and_cleanup, bind_tcp_listener, build_router, spawn_workspace_server,
+};
 use lanpipe::state::AppState;
 
 fn main() -> ExitCode {
@@ -158,16 +160,9 @@ async fn run_session(
         .spawn_watchdogs(state.config.ttl, state.config.idle);
     state.lifecycle.spawn_signal_handler();
 
-    match server_task.await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return Err(err).context("workspace server exited with I/O error"),
-        Err(err) => return Err(err).context("workspace server task panicked"),
-    }
-
-    state
-        .lifecycle
-        .drain_and_cleanup(state.config.drop_dir.as_deref())
-        .await;
+    await_server_and_cleanup(server_task, &state)
+        .await
+        .context("workspace server exited abnormally")?;
 
     if !state.config.quiet {
         let reason = state

@@ -15,8 +15,8 @@ use serde_json::Value;
 use lanpipe::cli::Cli;
 use lanpipe::lifecycle::ShutdownReason;
 use lanpipe::server::{
-    apply_global_layers, bind_tcp_listener, build_router, build_router_unwrapped,
-    spawn_workspace_server,
+    apply_global_layers, await_server_and_cleanup, bind_tcp_listener, build_router,
+    build_router_unwrapped, spawn_workspace_server,
 };
 use lanpipe::state::{AppState, ServerEvent};
 
@@ -575,6 +575,57 @@ async fn ttl_and_idle_trigger_graceful_shutdown_and_staging_cleanup() {
     assert_eq!(
         guarded_server.state.lifecycle.shutdown_reason(),
         Some(ShutdownReason::IdleTimeout)
+    );
+
+    // 4. Abnormal server exit still cancels watchdogs and removes .lanpipe-staging/ (NFR-6)
+    let err_drop_tmp = tempfile::tempdir().expect("tempdir");
+    let err_staging = err_drop_tmp.path().join(".lanpipe-staging");
+    std::fs::create_dir_all(&err_staging).expect("create error-path staging");
+    std::fs::write(err_staging.join("orphan.part"), b"partial").expect("write orphan");
+
+    let cli = Cli::try_parse_from([
+        "lanpipe",
+        "--bind",
+        "127.0.0.1",
+        "--drop",
+        err_drop_tmp.path().to_str().unwrap(),
+        "--ttl",
+        "1h",
+    ])
+    .expect("valid cli");
+    let err_state = AppState::new(cli.resolve_config(true).unwrap()).unwrap();
+    err_state
+        .lifecycle
+        .spawn_watchdogs(err_state.config.ttl, None);
+
+    let failing_task = tokio::spawn(async {
+        Err::<(), std::io::Error>(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated listener failure",
+        ))
+    });
+    let err_outcome = await_server_and_cleanup(failing_task, &err_state).await;
+    assert!(err_outcome.is_err(), "server error must still propagate");
+    assert!(
+        err_state.lifecycle.cancel_token().is_cancelled(),
+        "background watchdogs must be cancelled on server failure"
+    );
+    assert!(
+        !err_staging.exists(),
+        ".lanpipe-staging must be cleaned even when server exits with an error"
+    );
+
+    // 5. Normal TTL exit preserves ShutdownReason::TtlExpired through await_server_and_cleanup
+    let ttl_server = TestServer::start(&["--ttl", "100ms"], true).await;
+    ttl_server
+        .state
+        .lifecycle
+        .spawn_watchdogs(ttl_server.state.config.ttl, None);
+    let ok_outcome = await_server_and_cleanup(ttl_server.handle, &ttl_server.state).await;
+    assert!(ok_outcome.is_ok());
+    assert_eq!(
+        ttl_server.state.lifecycle.shutdown_reason(),
+        Some(ShutdownReason::TtlExpired)
     );
 }
 
