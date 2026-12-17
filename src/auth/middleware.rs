@@ -1,16 +1,49 @@
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{FromRef, Request, State};
 use axum::http::{HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::auth::PeerInfo;
+use crate::auth::{AuthService, OriginPolicy, PeerInfo};
 use crate::error::AppError;
+use crate::lifecycle::LifecycleCoordinator;
 use crate::state::AppState;
 
 #[derive(Debug, Clone)]
 pub struct AuthenticatedPeer(pub PeerInfo);
+
+/// Narrowed state slice for [`require_auth_middleware`] (Interface Segregation Principle).
+#[derive(Clone)]
+pub struct AuthMiddlewareState {
+    pub auth: AuthService,
+    pub lifecycle: LifecycleCoordinator,
+}
+
+impl FromRef<Arc<AppState>> for AuthMiddlewareState {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self {
+            auth: state.auth.clone(),
+            lifecycle: state.lifecycle.clone(),
+        }
+    }
+}
+
+impl FromRef<Arc<AppState>> for OriginPolicy {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        state.origin_policy.clone()
+    }
+}
+
+/// Narrowed state slice for [`enforce_read_only_middleware`] (Interface Segregation Principle).
+#[derive(Debug, Clone, Copy)]
+pub struct ReadOnlyGuard(pub bool);
+
+impl FromRef<Arc<AppState>> for ReadOnlyGuard {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        Self(state.config.read_only)
+    }
+}
 
 pub const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
@@ -37,21 +70,21 @@ pub fn apply_security_headers(headers: &mut axum::http::HeaderMap) {
 }
 
 pub async fn require_auth_middleware(
-    State(state): State<Arc<AppState>>,
+    State(ctx): State<AuthMiddlewareState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(peer) = state.auth.verify_cookie_headers(request.headers()) else {
+    let Some(peer) = ctx.auth.verify_cookie_headers(request.headers()) else {
         return AppError::Unauthorized("Valid session cookie required.".to_owned()).into_response();
     };
 
-    state.lifecycle.touch_activity();
+    ctx.lifecycle.touch_activity();
     request.extensions_mut().insert(AuthenticatedPeer(peer));
     next.run(request).await
 }
 
 pub async fn validate_origin_middleware(
-    State(state): State<Arc<AppState>>,
+    State(origin_policy): State<OriginPolicy>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -61,7 +94,7 @@ pub async fn validate_origin_middleware(
                 .into_response();
         };
 
-        if !state.is_origin_allowed(origin_str) {
+        if !origin_policy.is_allowed(origin_str) {
             return AppError::ForbiddenOrigin(
                 "Cross-origin request blocked by session Origin policy.".to_owned(),
             )
@@ -73,11 +106,11 @@ pub async fn validate_origin_middleware(
 }
 
 pub async fn enforce_read_only_middleware(
-    State(state): State<Arc<AppState>>,
+    State(ReadOnlyGuard(read_only)): State<ReadOnlyGuard>,
     request: Request,
     next: Next,
 ) -> Response {
-    if state.config.read_only && is_mutating_method(request.method()) {
+    if read_only && is_mutating_method(request.method()) {
         return AppError::ForbiddenReadOnly(
             "Session is in read-only mode; mutations are disabled.".to_owned(),
         )

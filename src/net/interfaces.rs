@@ -76,6 +76,7 @@ impl NetworkState {
         &self.candidates
     }
 
+    #[must_use]
     pub fn active_ip(&self) -> IpAddr {
         if let Some(ip) = self.explicit_bind {
             return ip;
@@ -88,6 +89,7 @@ impl NetworkState {
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
     }
 
+    #[must_use]
     pub fn active_candidate(&self) -> Option<&InterfaceCandidate> {
         let idx = self.selected_idx.load(AtomicOrdering::Acquire);
         self.candidates.get(idx).or_else(|| self.candidates.first())
@@ -98,11 +100,22 @@ impl NetworkState {
             return self.active_candidate();
         }
         let len = self.candidates.len();
-        let next = (self.selected_idx.load(AtomicOrdering::Acquire) + 1) % len;
-        self.selected_idx.store(next, AtomicOrdering::Release);
-        self.candidates.get(next)
+        let mut current = self.selected_idx.load(AtomicOrdering::Acquire);
+        loop {
+            let next = (current + 1) % len;
+            match self.selected_idx.compare_exchange_weak(
+                current,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return self.candidates.get(next),
+                Err(observed) => current = observed,
+            }
+        }
     }
 
+    #[must_use]
     pub fn allowed_hosts(&self) -> &[String] {
         &self.allowed_hosts
     }
@@ -137,6 +150,7 @@ fn compute_allowed_hosts(
     hosts
 }
 
+#[must_use]
 pub fn format_host_ip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
@@ -251,11 +265,13 @@ pub fn score_interface(
     score
 }
 
+#[must_use]
 pub fn is_rfc1918(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 
+#[must_use]
 pub fn is_cgnat(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     a == 100 && (64..=127).contains(&b)

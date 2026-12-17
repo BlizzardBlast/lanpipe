@@ -1,9 +1,10 @@
 use std::io::{self, Write};
 use std::net::IpAddr;
 
-use crate::cli::SessionConfig;
+use crate::cli::{Capabilities, SessionConfig};
 use crate::net::interfaces::format_host_ip;
 
+#[must_use]
 pub fn build_join_url(tls: bool, ip: IpAddr, port: u16, token: &str) -> String {
     let scheme = if tls { "https" } else { "http" };
     let host = format_host_ip(ip);
@@ -14,40 +15,81 @@ pub fn render_qr_string(url: &str) -> Result<String, qr2term::QrError> {
     qr2term::generate_qr_string(url)
 }
 
+/// Narrow display-only descriptor for rendering the host startup banner & QR code.
+#[derive(Debug, Clone, Copy)]
+pub struct StartupBannerInfo<'a> {
+    pub capabilities: Capabilities,
+    pub send_count: usize,
+    pub proxy_count: usize,
+    pub read_only: bool,
+    pub tls: bool,
+    pub no_qr: bool,
+    pub quiet: bool,
+    pub bind_is_unspecified: bool,
+    pub active_ip: IpAddr,
+    pub active_iface_name: Option<&'a str>,
+    pub port: u16,
+    pub join_url: &'a str,
+    pub candidate_count: usize,
+}
+
+impl<'a> StartupBannerInfo<'a> {
+    #[must_use]
+    pub fn from_session(
+        config: &SessionConfig,
+        active_ip: IpAddr,
+        active_iface_name: Option<&'a str>,
+        port: u16,
+        join_url: &'a str,
+        candidate_count: usize,
+    ) -> Self {
+        Self {
+            capabilities: config.capabilities,
+            send_count: config.send_paths.len(),
+            proxy_count: config.proxies.len(),
+            read_only: config.read_only,
+            tls: config.tls,
+            no_qr: config.no_qr,
+            quiet: config.quiet,
+            bind_is_unspecified: config.bind_ip.is_unspecified(),
+            active_ip,
+            active_iface_name,
+            port,
+            join_url,
+            candidate_count,
+        }
+    }
+}
+
 /// Write startup banner and optional UTF-8 QR code strictly to the provided writer (always `stderr`).
 pub fn write_startup_banner<W: Write>(
     writer: &mut W,
-    config: &SessionConfig,
-    active_ip: IpAddr,
-    active_iface_name: Option<&str>,
-    port: u16,
-    join_url: &str,
-    candidate_count: usize,
+    info: &StartupBannerInfo<'_>,
 ) -> io::Result<()> {
-    if config.quiet {
-        writeln!(writer, "{join_url}")?;
+    if info.quiet {
+        writeln!(writer, "{}", info.join_url)?;
         writer.flush()?;
         return Ok(());
     }
 
     let mut modes = Vec::new();
-    if config.capabilities.send {
-        modes.push(format!("send({})", config.send_paths.len()));
+    if info.capabilities.send {
+        modes.push(format!("send({})", info.send_count));
     }
-    if config.capabilities.drop {
+    if info.capabilities.drop {
         modes.push("drop".to_owned());
     }
-    if config.capabilities.pipe_out {
+    if info.capabilities.pipe_out {
         modes.push("pipe".to_owned());
     }
-    if config.capabilities.recv {
+    if info.capabilities.recv {
         modes.push("recv".to_owned());
     }
-    if config.capabilities.scratchpad {
+    if info.capabilities.scratchpad {
         modes.push("scratchpad".to_owned());
     }
-    if config.capabilities.proxy {
-        modes.push(format!("proxy({})", config.proxies.len()));
+    if info.capabilities.proxy {
+        modes.push(format!("proxy({})", info.proxy_count));
     }
 
     writeln!(writer)?;
@@ -56,30 +98,26 @@ pub fn write_startup_banner<W: Write>(
         "lanpipe v{}  [{}]{}",
         env!("CARGO_PKG_VERSION"),
         modes.join(", "),
-        if config.read_only {
-            "  [READ-ONLY]"
-        } else {
-            ""
-        }
+        if info.read_only { "  [READ-ONLY]" } else { "" }
     )?;
 
-    let host = format_host_ip(active_ip);
-    match active_iface_name {
-        Some(name) => writeln!(writer, "Interface: {name} ({host}:{port})")?,
-        None => writeln!(writer, "Listening: {host}:{port}")?,
+    let host = format_host_ip(info.active_ip);
+    match info.active_iface_name {
+        Some(name) => writeln!(writer, "Interface: {name} ({host}:{})", info.port)?,
+        None => writeln!(writer, "Listening: {host}:{}", info.port)?,
     }
 
-    if !config.tls {
+    if !info.tls {
         writeln!(
             writer,
             "Note: running over plain HTTP on LAN (use --tls for HTTPS on untrusted Wi-Fi)"
         )?;
     }
 
-    writeln!(writer, "Join URL:  {join_url}")?;
+    writeln!(writer, "Join URL:  {}", info.join_url)?;
 
-    if !config.no_qr {
-        match render_qr_string(join_url) {
+    if !info.no_qr {
+        match render_qr_string(info.join_url) {
             Ok(qr) => {
                 writeln!(writer)?;
                 write!(writer, "{qr}")?;
@@ -90,10 +128,11 @@ pub fn write_startup_banner<W: Write>(
         }
     }
 
-    if candidate_count > 1 && config.bind_ip.is_unspecified() {
+    if info.candidate_count > 1 && info.bind_is_unspecified {
         writeln!(
             writer,
-            "Detected {candidate_count} LAN interfaces. Press Ctrl+C to stop."
+            "Detected {} LAN interfaces. Press Ctrl+C to stop.",
+            info.candidate_count
         )?;
     } else {
         writeln!(writer, "Press Ctrl+C to stop.")?;
@@ -102,25 +141,10 @@ pub fn write_startup_banner<W: Write>(
     writer.flush()
 }
 
-pub fn print_startup_banner_stderr(
-    config: &SessionConfig,
-    active_ip: IpAddr,
-    active_iface_name: Option<&str>,
-    port: u16,
-    join_url: &str,
-    candidate_count: usize,
-) -> io::Result<()> {
+pub fn print_startup_banner_stderr(info: &StartupBannerInfo<'_>) -> io::Result<()> {
     let stderr = io::stderr();
     let mut handle = stderr.lock();
-    write_startup_banner(
-        &mut handle,
-        config,
-        active_ip,
-        active_iface_name,
-        port,
-        join_url,
-        candidate_count,
-    )
+    write_startup_banner(&mut handle, info)
 }
 
 #[cfg(test)]
@@ -136,63 +160,33 @@ mod tests {
     fn quiet_mode_writes_only_join_url() {
         let cli = Cli::try_parse_from(["lanpipe", "--quiet"]).unwrap();
         let cfg = cli.resolve_config(true).unwrap();
-        let url = build_join_url(
-            false,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
-            49152,
-            "tok",
-        );
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        let url = build_join_url(false, ip, 49152, "tok");
+        let info = StartupBannerInfo::from_session(&cfg, ip, Some("en0"), 49152, &url, 1);
+
         let mut buf = Vec::new();
-        write_startup_banner(
-            &mut buf,
-            &cfg,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
-            Some("en0"),
-            49152,
-            &url,
-            1,
-        )
-        .unwrap();
+        write_startup_banner(&mut buf, &info).unwrap();
         let out = String::from_utf8(buf).unwrap();
         assert_eq!(out, format!("{url}\n"));
     }
 
     #[test]
     fn default_mode_renders_qr_and_no_qr_suppresses_it() {
-        let url = build_join_url(
-            false,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
-            49152,
-            "tok",
-        );
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        let url = build_join_url(false, ip, 49152, "tok");
 
         let cli_qr = Cli::try_parse_from(["lanpipe"]).unwrap();
         let cfg_qr = cli_qr.resolve_config(true).unwrap();
+        let info_qr = StartupBannerInfo::from_session(&cfg_qr, ip, Some("en0"), 49152, &url, 1);
         let mut with_qr = Vec::new();
-        write_startup_banner(
-            &mut with_qr,
-            &cfg_qr,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
-            Some("en0"),
-            49152,
-            &url,
-            1,
-        )
-        .unwrap();
+        write_startup_banner(&mut with_qr, &info_qr).unwrap();
 
         let cli_no_qr = Cli::try_parse_from(["lanpipe", "--no-qr"]).unwrap();
         let cfg_no_qr = cli_no_qr.resolve_config(true).unwrap();
+        let info_no_qr =
+            StartupBannerInfo::from_session(&cfg_no_qr, ip, Some("en0"), 49152, &url, 1);
         let mut without_qr = Vec::new();
-        write_startup_banner(
-            &mut without_qr,
-            &cfg_no_qr,
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
-            Some("en0"),
-            49152,
-            &url,
-            1,
-        )
-        .unwrap();
+        write_startup_banner(&mut without_qr, &info_no_qr).unwrap();
 
         let s_with = String::from_utf8(with_qr).unwrap();
         let s_without = String::from_utf8(without_qr).unwrap();

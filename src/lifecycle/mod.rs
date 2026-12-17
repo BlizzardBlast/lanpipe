@@ -51,6 +51,7 @@ struct LifecycleInner {
     events: broadcast::Sender<ServerEvent>,
 }
 
+#[must_use = "dropping ActiveTransferGuard immediately ends transfer tracking"]
 pub struct ActiveTransferGuard {
     inner: Arc<LifecycleInner>,
 }
@@ -58,11 +59,15 @@ pub struct ActiveTransferGuard {
 impl Drop for ActiveTransferGuard {
     fn drop(&mut self) {
         self.inner.active_transfers.fetch_sub(1, Ordering::AcqRel);
-        let elapsed = self.inner.started_at.elapsed().as_millis() as u64;
+        let elapsed = elapsed_ms(self.inner.started_at);
         self.inner
             .last_activity_ms
             .store(elapsed, Ordering::Release);
     }
+}
+
+fn elapsed_ms(started_at: Instant) -> u64 {
+    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl LifecycleCoordinator {
@@ -81,6 +86,7 @@ impl LifecycleCoordinator {
         }
     }
 
+    #[must_use]
     pub fn cancel_token(&self) -> CancellationToken {
         self.inner.cancel_token.clone()
     }
@@ -94,18 +100,20 @@ impl LifecycleCoordinator {
     }
 
     pub fn touch_activity(&self) {
-        let elapsed = self.inner.started_at.elapsed().as_millis() as u64;
+        let elapsed = elapsed_ms(self.inner.started_at);
         self.inner
             .last_activity_ms
             .store(elapsed, Ordering::Release);
     }
 
+    #[must_use]
     pub fn idle_duration(&self) -> Duration {
-        let now_ms = self.inner.started_at.elapsed().as_millis() as u64;
+        let now_ms = elapsed_ms(self.inner.started_at);
         let last_ms = self.inner.last_activity_ms.load(Ordering::Acquire);
         Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
 
+    #[must_use]
     pub fn active_transfers(&self) -> usize {
         self.inner.active_transfers.load(Ordering::Acquire)
     }
@@ -118,6 +126,7 @@ impl LifecycleCoordinator {
         }
     }
 
+    #[must_use]
     pub fn shutdown_reason(&self) -> Option<ShutdownReason> {
         *self.inner.shutdown_reason.lock()
     }

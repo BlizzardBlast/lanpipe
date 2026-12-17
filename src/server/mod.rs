@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::FromRef;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -18,6 +19,7 @@ use crate::auth::middleware::{
     apply_security_headers, enforce_read_only_middleware, require_auth_middleware,
     security_headers_middleware, validate_origin_middleware,
 };
+use crate::auth::{AuthMiddlewareState, OriginPolicy, ReadOnlyGuard};
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -30,19 +32,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// Builds the workspace router without global panic/header layers (useful for composing
 /// extra test routes before calling [`apply_global_layers`] once).
 pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
+    let read_only = ReadOnlyGuard::from_ref(&state);
+    let origin_policy = OriginPolicy::from_ref(&state);
+    let auth_state = AuthMiddlewareState::from_ref(&state);
+
     let api_router = Router::new()
         .route("/session", get(routes::get_session))
         .fallback(routes::api_not_found)
         .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
+            read_only,
             enforce_read_only_middleware,
         ))
         .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
+            origin_policy,
             validate_origin_middleware,
         ))
         .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
+            auth_state,
             require_auth_middleware,
         ));
 

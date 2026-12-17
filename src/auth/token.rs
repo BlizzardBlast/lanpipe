@@ -1,29 +1,23 @@
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::{HeaderMap, header};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
+use zeroize::Zeroize;
+
+use crate::auth::cookie::{
+    COOKIE_NAME, extract_cookie_value, format_set_cookie, iter_session_cookie_values,
+};
+use crate::auth::peer::{PeerInfo, PeerStore};
 
 type HmacSha256 = Hmac<Sha256>;
-
-pub const COOKIE_NAME: &str = "lanpipe_sid";
-pub const MAX_ACTIVE_PEERS: usize = 256;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerInfo {
-    pub peer_id: String,
-    pub peer_label: String,
-    pub joined_at: OffsetDateTime,
-}
 
 #[derive(Clone)]
 pub struct AuthService {
@@ -32,16 +26,21 @@ pub struct AuthService {
 
 struct AuthInner {
     session_secret_b64url: String,
-    hmac_key: [u8; 32],
-    peers: DashMap<String, PeerInfo>,
-    any_peer_connected: AtomicBool,
+    hmac_template: HmacSha256,
+    peers: PeerStore,
+}
+
+impl Drop for AuthInner {
+    fn drop(&mut self) {
+        self.session_secret_b64url.zeroize();
+    }
 }
 
 impl fmt::Debug for AuthService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthService")
             .field("session_secret_b64url", &"<redacted>")
-            .field("hmac_key", &"<redacted>")
+            .field("hmac_template", &"<redacted>")
             .field("peer_count", &self.inner.peers.len())
             .finish()
     }
@@ -59,23 +58,29 @@ impl AuthService {
             .map_err(|e| std::io::Error::other(format!("OS CSPRNG failure: {e}")))?;
 
         let session_secret_b64url = URL_SAFE_NO_PAD.encode(token_bytes);
+        token_bytes.zeroize();
+
+        let hmac_template = HmacSha256::new_from_slice(&hmac_key)
+            .map_err(|e| std::io::Error::other(format!("HMAC key initialization failure: {e}")))?;
+        hmac_key.zeroize();
 
         Ok(Self {
             inner: Arc::new(AuthInner {
                 session_secret_b64url,
-                hmac_key,
-                peers: DashMap::new(),
-                any_peer_connected: AtomicBool::new(false),
+                hmac_template,
+                peers: PeerStore::new(),
             }),
         })
     }
 
     /// Raw capability token for constructing the `/join?t=...` QR URL.
     /// NEVER log this value.
+    #[must_use]
     pub fn join_token(&self) -> &str {
         &self.inner.session_secret_b64url
     }
 
+    #[must_use]
     pub fn verify_capability_token(&self, candidate: &str) -> bool {
         let expected = self.inner.session_secret_b64url.as_bytes();
         let actual = candidate.as_bytes();
@@ -86,23 +91,10 @@ impl AuthService {
     }
 
     pub fn register_peer(&self, user_agent: Option<&str>, tls: bool) -> (PeerInfo, String) {
-        self.evict_oldest_peer_if_full();
-        let peer_id = self.generate_unique_peer_id();
-        let peer_label = parse_peer_label(user_agent);
-        let now = OffsetDateTime::now_utc();
-        let issued_unix = now.unix_timestamp();
-
-        let info = PeerInfo {
-            peer_id: peer_id.clone(),
-            peer_label,
-            joined_at: now,
-        };
-        self.inner.peers.insert(peer_id.clone(), info.clone());
-        self.inner.any_peer_connected.store(true, Ordering::Release);
-
-        let cookie_value = self.sign_cookie_value(&peer_id, issued_unix);
+        let info = self.inner.peers.insert_new(user_agent);
+        let issued_unix = info.joined_at.unix_timestamp();
+        let cookie_value = self.sign_cookie_value(&info.peer_id, issued_unix);
         let set_cookie = format_set_cookie(&cookie_value, tls);
-
         (info, set_cookie)
     }
 
@@ -113,7 +105,7 @@ impl AuthService {
             let issued_unix = OffsetDateTime::now_utc().unix_timestamp();
             let cookie_value = self.sign_cookie_value(&existing.peer_id, issued_unix);
             let set_cookie = format_set_cookie(&cookie_value, tls);
-            self.inner.any_peer_connected.store(true, Ordering::Release);
+            self.inner.peers.mark_connected();
             return (existing, set_cookie);
         }
 
@@ -124,53 +116,23 @@ impl AuthService {
     }
 
     /// Inspects all `Cookie` headers (supporting RFC 9113 HTTP/2 split Cookie fields).
+    #[must_use]
     pub fn verify_cookie_headers(&self, headers: &HeaderMap) -> Option<PeerInfo> {
-        for raw in headers.get_all(header::COOKIE) {
-            if let Ok(cookie_header) = raw.to_str()
-                && let Some(peer) = self.verify_cookie_header(cookie_header)
-            {
+        for cookie_value in iter_session_cookie_values(headers) {
+            if let Some(peer) = self.verify_cookie_value(cookie_value) {
                 return Some(peer);
             }
         }
         None
     }
 
+    #[must_use]
     pub fn verify_cookie_header(&self, cookie_header: &str) -> Option<PeerInfo> {
         let value = extract_cookie_value(cookie_header, COOKIE_NAME)?;
         self.verify_cookie_value(value)
     }
 
-    pub fn peer_count(&self) -> usize {
-        self.inner.peers.len()
-    }
-
-    fn evict_oldest_peer_if_full(&self) {
-        while self.inner.peers.len() >= MAX_ACTIVE_PEERS {
-            let oldest_key = self
-                .inner
-                .peers
-                .iter()
-                .min_by_key(|entry| entry.value().joined_at)
-                .map(|entry| entry.key().clone());
-            match oldest_key {
-                Some(key) => {
-                    self.inner.peers.remove(&key);
-                }
-                None => break,
-            }
-        }
-    }
-
-    fn generate_unique_peer_id(&self) -> String {
-        for _ in 0..8 {
-            let candidate = generate_peer_id();
-            if !self.inner.peers.contains_key(&candidate) {
-                return candidate;
-            }
-        }
-        generate_peer_id()
-    }
-
+    #[must_use]
     pub fn verify_cookie_value(&self, cookie_value: &str) -> Option<PeerInfo> {
         let mut parts = cookie_value.split('.');
         let peer_id = parts.next()?;
@@ -194,11 +156,17 @@ impl AuthService {
             return None;
         }
 
-        self.inner.peers.get(peer_id).map(|entry| entry.clone())
+        self.inner.peers.get(peer_id)
     }
 
+    #[must_use]
     pub fn has_any_peer_connected(&self) -> bool {
-        self.inner.any_peer_connected.load(Ordering::Acquire)
+        self.inner.peers.has_any_connected()
+    }
+
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.inner.peers.len()
     }
 
     fn sign_cookie_value(&self, peer_id: &str, issued_unix: i64) -> String {
@@ -209,11 +177,7 @@ impl AuthService {
     }
 
     fn compute_mac(&self, peer_id: &str, issued_str: &str) -> [u8; 32] {
-        // Key length is fixed at 32 bytes; HMAC-SHA256 accepts any key size.
-        let mut mac = match HmacSha256::new_from_slice(&self.inner.hmac_key) {
-            Ok(m) => m,
-            Err(_) => unreachable!("HMAC-SHA256 accepts 32-byte keys"),
-        };
+        let mut mac = self.inner.hmac_template.clone();
         mac.update(peer_id.as_bytes());
         mac.update(b".");
         mac.update(issued_str.as_bytes());
@@ -221,90 +185,12 @@ impl AuthService {
     }
 }
 
-fn generate_peer_id() -> String {
-    let mut bytes = [0u8; 8];
-    if OsRng.try_fill_bytes(&mut bytes).is_err() {
-        let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
-        bytes = (nanos as u64).to_le_bytes();
-    }
-    format!(
-        "p_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]
-    )
-}
-
-fn format_set_cookie(cookie_value: &str, tls: bool) -> String {
-    if tls {
-        format!("{COOKIE_NAME}={cookie_value}; HttpOnly; SameSite=Strict; Path=/; Secure")
-    } else {
-        format!("{COOKIE_NAME}={cookie_value}; HttpOnly; SameSite=Strict; Path=/")
-    }
-}
-
-fn extract_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
-    for pair in cookie_header.split(';') {
-        let trimmed = pair.trim();
-        if let Some((name, val)) = trimmed.split_once('=')
-            && name.trim() == target_name
-        {
-            return Some(val.trim());
-        }
-    }
-    None
-}
-
-pub fn parse_peer_label(user_agent: Option<&str>) -> String {
-    let Some(ua) = user_agent else {
-        return "LAN Device".to_owned();
-    };
-    let lower = ua.to_ascii_lowercase();
-
-    if lower.contains("curl/") {
-        return "curl".to_owned();
-    }
-    if lower.contains("wget/") {
-        return "wget".to_owned();
-    }
-
-    let device = if lower.contains("iphone") {
-        "iPhone"
-    } else if lower.contains("ipad") {
-        "iPad"
-    } else if lower.contains("android") {
-        "Android"
-    } else if lower.contains("macintosh") || lower.contains("mac os x") {
-        "macOS"
-    } else if lower.contains("windows") {
-        "Windows"
-    } else if lower.contains("linux") {
-        "Linux"
-    } else {
-        ""
-    };
-
-    let browser = if lower.contains("edg/") || lower.contains("edgios") {
-        "Edge"
-    } else if lower.contains("firefox/") || lower.contains("fxios") {
-        "Firefox"
-    } else if lower.contains("crios") || lower.contains("chrome/") {
-        "Chrome"
-    } else if lower.contains("safari/") {
-        "Safari"
-    } else {
-        ""
-    };
-
-    match (device, browser) {
-        ("", "") => "LAN Device".to_owned(),
-        (d, "") => d.to_owned(),
-        ("", b) => b.to_owned(),
-        (d, b) => format!("{d} {b}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use axum::http::HeaderValue;
+
     use super::*;
+    use crate::auth::peer::MAX_ACTIVE_PEERS;
 
     #[test]
     fn capability_token_is_43_chars_and_verifies_in_constant_time() {
@@ -364,8 +250,6 @@ mod tests {
 
     #[test]
     fn verify_cookie_headers_handles_http2_split_cookie_fields() {
-        use axum::http::HeaderValue;
-
         let auth = AuthService::generate().unwrap();
         let (peer, set_cookie) = auth.register_peer(Some("curl/8.0"), false);
         let cookie_pair = set_cookie.split(';').next().unwrap();
@@ -380,8 +264,6 @@ mod tests {
 
     #[test]
     fn join_or_refresh_reuses_peer_and_enforces_peer_cap() {
-        use axum::http::HeaderValue;
-
         let auth = AuthService::generate().unwrap();
         let (peer1, set_cookie1) = auth.register_peer(Some("curl/8.0"), false);
         let cookie_pair = set_cookie1.split(';').next().unwrap();

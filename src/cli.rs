@@ -50,6 +50,7 @@ pub enum PrimaryTab {
 }
 
 impl Capabilities {
+    #[must_use]
     pub fn primary_tab(&self) -> PrimaryTab {
         if self.recv {
             PrimaryTab::Recv
@@ -64,6 +65,7 @@ impl Capabilities {
         }
     }
 
+    #[must_use]
     pub fn any_enabled(&self) -> bool {
         self.send || self.drop || self.pipe_out || self.recv || self.scratchpad || self.proxy
     }
@@ -456,6 +458,20 @@ fn is_loopback_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Pure upload quota calculation (`SEC-3`: `min(free_disk * 0.80, 100 GiB)` or explicit cap).
+#[must_use]
+pub fn compute_quota_from_available_bytes(
+    explicit: Option<u64>,
+    available_bytes: Option<u64>,
+) -> u64 {
+    if let Some(bytes) = explicit {
+        return bytes;
+    }
+    let available = available_bytes.unwrap_or(DEFAULT_MAX_UPLOAD_CAP_BYTES);
+    let eighty_percent = (available / 5).saturating_mul(4);
+    eighty_percent.min(DEFAULT_MAX_UPLOAD_CAP_BYTES)
+}
+
 fn compute_max_upload_bytes(explicit: Option<u64>, drop_dir: Option<&std::path::Path>) -> u64 {
     if let Some(bytes) = explicit {
         return bytes;
@@ -478,9 +494,8 @@ fn compute_max_upload_bytes(explicit: Option<u64>, drop_dir: Option<&std::path::
         }
     }
 
-    let available = fs2::available_space(probe).unwrap_or(DEFAULT_MAX_UPLOAD_CAP_BYTES);
-    let eighty_percent = available / 5 * 4;
-    eighty_percent.min(DEFAULT_MAX_UPLOAD_CAP_BYTES)
+    let available = fs2::available_space(probe).ok();
+    compute_quota_from_available_bytes(None, available)
 }
 
 #[cfg(test)]
@@ -561,5 +576,22 @@ mod tests {
             compute_max_upload_bytes(None, Some(std::path::Path::new("nonexistent_rel_drop_dir")));
         assert_eq!(relative, expected);
         assert!(relative > 0);
+    }
+
+    #[test]
+    fn quota_calculation_applies_explicit_cap_eighty_percent_and_ceiling() {
+        assert_eq!(
+            compute_quota_from_available_bytes(Some(500_000_000), Some(1_000)),
+            500_000_000
+        );
+        assert_eq!(compute_quota_from_available_bytes(None, Some(0)), 0);
+        assert_eq!(
+            compute_quota_from_available_bytes(None, Some(10 * 1024 * 1024 * 1024)),
+            8 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_quota_from_available_bytes(None, Some(500 * 1024 * 1024 * 1024)),
+            DEFAULT_MAX_UPLOAD_CAP_BYTES
+        );
     }
 }

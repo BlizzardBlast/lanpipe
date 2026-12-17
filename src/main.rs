@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::ExitCode;
@@ -11,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 
 use lanpipe::cli::Cli;
 use lanpipe::net::diag::{check_wsl2_warning_stderr, spawn_no_connection_watchdog};
-use lanpipe::net::qr::{build_join_url, print_startup_banner_stderr};
+use lanpipe::net::qr::{StartupBannerInfo, build_join_url, print_startup_banner_stderr};
 use lanpipe::server::{bind_tcp_listener, build_router, spawn_workspace_server};
 use lanpipe::state::AppState;
 
@@ -21,12 +22,9 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
-            let code = err.exit_code();
-            let stderr = io::stderr();
-            let mut handle = stderr.lock();
-            let _ = write!(handle, "{err}");
-            let _ = handle.flush();
-            return ExitCode::from(code as u8);
+            let code = u8::try_from(err.exit_code()).unwrap_or(1);
+            write_stderr_raw(&err);
+            return ExitCode::from(code);
         }
     };
 
@@ -34,10 +32,7 @@ fn main() -> ExitCode {
     let config = match cli.resolve_config(stdin_is_terminal) {
         Ok(cfg) => cfg,
         Err(err) => {
-            let stderr = io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(handle, "error: {err}");
-            let _ = handle.flush();
+            eprint_error(err);
             return ExitCode::from(2);
         }
     };
@@ -45,13 +40,9 @@ fn main() -> ExitCode {
     init_tracing(config.verbose);
 
     if config.tls {
-        let stderr = io::stderr();
-        let mut handle = stderr.lock();
-        let _ = writeln!(
-            handle,
-            "error: --tls / --tls-cert / --tls-key is not yet implemented in Milestone M0 (scheduled for Milestone M4)"
+        eprint_error(
+            "--tls / --tls-cert / --tls-key is not yet implemented in Milestone M0 (scheduled for Milestone M4)",
         );
-        let _ = handle.flush();
         return ExitCode::from(1);
     }
 
@@ -59,13 +50,9 @@ fn main() -> ExitCode {
     let state = match AppState::new(config) {
         Ok(state) => state,
         Err(err) => {
-            let stderr = io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(
-                handle,
-                "error: failed to initialize session security state: {err}"
-            );
-            let _ = handle.flush();
+            eprint_error(format_args!(
+                "failed to initialize session security state: {err}"
+            ));
             return ExitCode::from(1);
         }
     };
@@ -73,14 +60,10 @@ fn main() -> ExitCode {
     let (listener, local_addr) = match bind_tcp_listener(state.config.bind_ip, state.config.port) {
         Ok(bound) => bound,
         Err(err) => {
-            let stderr = io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(
-                handle,
-                "error: failed to bind workspace listener on {}:{}: {err}",
+            eprint_error(format_args!(
+                "failed to bind workspace listener on {}:{}: {err}",
                 state.config.bind_ip, state.config.port
-            );
-            let _ = handle.flush();
+            ));
             return ExitCode::from(1);
         }
     };
@@ -91,9 +74,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            let stderr = io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(handle, "error: failed to initialize async runtime: {err}");
+            eprint_error(format_args!("failed to initialize async runtime: {err}"));
             return ExitCode::from(1);
         }
     };
@@ -101,13 +82,24 @@ fn main() -> ExitCode {
     match runtime.block_on(run_session(state, listener, local_addr)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let stderr = io::stderr();
-            let mut handle = stderr.lock();
-            let _ = writeln!(handle, "error: {err:#}");
-            let _ = handle.flush();
+            eprint_error(format_args!("{err:#}"));
             ExitCode::from(1)
         }
     }
+}
+
+fn eprint_error(msg: impl fmt::Display) {
+    let stderr = io::stderr();
+    let mut handle = stderr.lock();
+    let _ = writeln!(handle, "error: {msg}");
+    let _ = handle.flush();
+}
+
+fn write_stderr_raw(msg: impl fmt::Display) {
+    let stderr = io::stderr();
+    let mut handle = stderr.lock();
+    let _ = write!(handle, "{msg}");
+    let _ = handle.flush();
 }
 
 fn init_tracing(verbose: bool) {
@@ -144,15 +136,15 @@ async fn run_session(
         state.auth.join_token(),
     );
 
-    print_startup_banner_stderr(
+    let banner = StartupBannerInfo::from_session(
         &state.config,
         active_ip,
         active_iface_name,
         local_addr.port(),
         &join_url,
         state.network.candidates().len(),
-    )
-    .context("failed to write startup banner to stderr")?;
+    );
+    print_startup_banner_stderr(&banner).context("failed to write startup banner to stderr")?;
 
     check_wsl2_warning_stderr(state.network.candidates(), state.config.quiet).await;
     spawn_no_connection_watchdog(
@@ -183,10 +175,7 @@ async fn run_session(
             .shutdown_reason()
             .map(|r| r.as_str())
             .unwrap_or("completed");
-        let stderr = io::stderr();
-        let mut handle = stderr.lock();
-        let _ = writeln!(handle, "lanpipe stopped ({reason}).");
-        let _ = handle.flush();
+        write_stderr_raw(format_args!("lanpipe stopped ({reason}).\n"));
     }
 
     Ok(())
