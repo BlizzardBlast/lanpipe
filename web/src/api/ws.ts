@@ -7,8 +7,21 @@ export interface ScratchItem {
   ts: string;
 }
 
+export interface PipeFrame {
+  seq: number;
+  ts_ms: number;
+  text: string;
+}
+
 export type ServerWsMessage =
   | { type: "hello"; payload: { peer_id: string; server_time: string } }
+  | {
+      type: "pipe_backlog";
+      payload: { frames: PipeFrame[]; last_seq: number; eof: boolean };
+    }
+  | { type: "pipe_chunk"; payload: { frames: PipeFrame[] } }
+  | { type: "pipe_lagged"; payload: { skipped_frames: number } }
+  | { type: "pipe_eof"; payload: { total_frames: number } }
   | { type: "scratchpad_sync"; payload: { items: ScratchItem[] } }
   | { type: "scratchpad_added"; payload: { item: ScratchItem } }
   | { type: "scratchpad_deleted"; payload: { id: string } }

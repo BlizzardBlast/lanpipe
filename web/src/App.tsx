@@ -15,7 +15,17 @@ import {
 } from "./api/tus";
 import { LanpipeSocket, type ConnectionState, type ScratchItem } from "./api/ws";
 import { formatCountdown, utf8ByteLength } from "./utils/format";
+import {
+  applyPipeBacklog,
+  applyPipeChunk,
+  applyPipeEof,
+  applyPipeLagged,
+  createInitialPipeLogState,
+  DEFAULT_PIPE_BUFFER_LINES,
+  type PipeLogState,
+} from "./utils/pipeLog";
 import { FilesView } from "./views/FilesView";
+import { PipeView } from "./views/PipeView";
 import { RecvView } from "./views/RecvView";
 import { ScratchpadView } from "./views/ScratchpadView";
 
@@ -80,12 +90,14 @@ export function App() {
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [uploads, setUploads] = useState<TusUploadSnapshot[]>([]);
+  const [pipeLog, setPipeLog] = useState<PipeLogState>(() => createInitialPipeLogState());
   const [scratchItems, setScratchItems] = useState<ScratchItem[]>([]);
   const [scratchError, setScratchError] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<string | null>(null);
   const [theme, setTheme] = useState<"auto" | "light" | "dark">("auto");
   const socketRef = useRef<LanpipeSocket | null>(null);
   const uploadQueueRef = useRef<TusUploadQueue | null>(null);
+  const pipeBufferLinesRef = useRef<number>(DEFAULT_PIPE_BUFFER_LINES);
   const refreshSessionRef = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -140,6 +152,8 @@ export function App() {
       try {
         const manifest = await fetchSession();
         if (cancelled) return;
+        pipeBufferLinesRef.current =
+          manifest.limits.pipe_buffer_lines ?? DEFAULT_PIPE_BUFFER_LINES;
         setSession(manifest);
         setActiveTab(manifest.primary_tab);
         setBootError(null);
@@ -157,6 +171,26 @@ export function App() {
           onMessage: (msg) => {
             if (cancelled) return;
             switch (msg.type) {
+              case "pipe_backlog":
+                setPipeLog(applyPipeBacklog(msg.payload, pipeBufferLinesRef.current));
+                break;
+              case "pipe_chunk":
+                setPipeLog((prev) =>
+                  applyPipeChunk(prev, msg.payload.frames, pipeBufferLinesRef.current),
+                );
+                break;
+              case "pipe_lagged":
+                setPipeLog((prev) =>
+                  applyPipeLagged(
+                    prev,
+                    msg.payload.skipped_frames,
+                    pipeBufferLinesRef.current,
+                  ),
+                );
+                break;
+              case "pipe_eof":
+                setPipeLog((prev) => applyPipeEof(prev, msg.payload.total_frames));
+                break;
               case "scratchpad_sync":
                 setScratchItems(msg.payload.items);
                 setScratchError(null);
@@ -366,7 +400,7 @@ export function App() {
         </div>
       )}
 
-      <main class="content">
+      <main class={`content ${activeTab === "pipe" ? "content-wide" : ""}`}>
         {bootError ? (
           <div class="empty-state" role="alert">
             {bootError}
@@ -408,7 +442,7 @@ export function App() {
             }}
           />
         ) : activeTab === "pipe" ? (
-          <div class="empty-state">Live ANSI Log Viewer arrives in Milestone M3.</div>
+          <PipeView logState={pipeLog} sessionClosed={connState === "closed"} />
         ) : (
           <div class="empty-state">Localhost Previews arrive in Milestone M4.</div>
         )}

@@ -10,6 +10,7 @@ use crate::auth::{AuthService, OriginPolicy};
 use crate::cli::SessionConfig;
 use crate::lifecycle::LifecycleCoordinator;
 use crate::net::interfaces::NetworkState;
+use crate::pipe::PipeHub;
 use crate::scratchpad::{ScratchItem, ScratchpadStore};
 use crate::transfer::{ReceivedFileRecord, RecvGate, ResourceRegistry, UploadManager};
 
@@ -57,6 +58,7 @@ pub struct AppState {
     pub origin_policy: OriginPolicy,
     pub resources: ResourceRegistry,
     pub uploads: Option<Arc<UploadManager>>,
+    pub pipe: Option<Arc<PipeHub>>,
     pub recv: Option<Arc<RecvGate>>,
     pub received_files: RwLock<Vec<ReceivedFileRecord>>,
     pub scratchpad: Option<ScratchpadStore>,
@@ -98,6 +100,12 @@ impl AppState {
             .map(|dir| UploadManager::new(dir, config.max_upload_bytes))
             .transpose()?
             .map(Arc::new);
+        let pipe = config.capabilities.pipe_out.then(|| {
+            Arc::new(PipeHub::new(
+                config.pipe_buffer_lines,
+                config.pipe_buffer_bytes,
+            ))
+        });
         let scratchpad = config.capabilities.scratchpad.then(ScratchpadStore::new);
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         let lifecycle = LifecycleCoordinator::new(events.clone());
@@ -110,6 +118,7 @@ impl AppState {
             origin_policy,
             resources,
             uploads,
+            pipe,
             recv,
             received_files: RwLock::new(Vec::new()),
             scratchpad,

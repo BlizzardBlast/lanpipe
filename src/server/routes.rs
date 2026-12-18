@@ -29,6 +29,7 @@ struct SessionLimits {
     max_upload_bytes: u64,
     remaining_upload_bytes: u64,
     max_scratchpad_item_bytes: usize,
+    pipe_buffer_lines: usize,
     on_conflict: ConflictPolicy,
 }
 
@@ -120,6 +121,7 @@ pub async fn get_session(
             max_upload_bytes: state.config.max_upload_bytes,
             remaining_upload_bytes: state.remaining_upload_bytes(),
             max_scratchpad_item_bytes: MAX_SCRATCHPAD_ITEM_BYTES,
+            pipe_buffer_lines: state.config.pipe_buffer_lines,
             on_conflict: state.config.on_conflict,
         },
         proxies,

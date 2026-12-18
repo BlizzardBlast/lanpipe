@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
@@ -9,13 +10,19 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 use crate::auth::{AuthenticatedPeer, PeerInfo};
 use crate::lifecycle::GRACEFUL_DRAIN_MS;
+use crate::pipe::{PipeBacklog, PipeEvent, PipeHub, SharedPipeFrame};
 use crate::scratchpad::{ScratchItem, ScratchpadError};
 use crate::state::{AppState, ServerEvent};
 
 pub const MAX_WS_INBOUND_FRAME_BYTES: usize = 128 * 1024;
+pub const PIPE_BATCH_MAX_FRAMES: usize = 32;
+pub const PIPE_BATCH_WINDOW: Duration = Duration::from_millis(25);
+
+type WsSender = futures_util::stream::SplitSink<WebSocket, Message>;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -32,6 +39,20 @@ enum DirectServerMessage {
         peer_id: String,
         server_time: String,
     },
+    PipeBacklog {
+        frames: Vec<SharedPipeFrame>,
+        last_seq: u64,
+        eof: bool,
+    },
+    PipeChunk {
+        frames: Vec<SharedPipeFrame>,
+    },
+    PipeLagged {
+        skipped_frames: u64,
+    },
+    PipeEof {
+        total_frames: u64,
+    },
     ScratchpadSync {
         items: Vec<ScratchItem>,
     },
@@ -42,6 +63,176 @@ enum DirectServerMessage {
         code: &'static str,
         message: String,
     },
+}
+
+struct PipeWsState {
+    rx: Option<broadcast::Receiver<PipeEvent>>,
+    last_sent_seq: u64,
+    eof_sent: bool,
+    batch: Vec<SharedPipeFrame>,
+    flush_deadline: Option<Instant>,
+}
+
+impl PipeWsState {
+    fn init(hub: Option<&Arc<PipeHub>>) -> (Option<PipeBacklog>, Self) {
+        let Some(hub) = hub else {
+            return (
+                None,
+                Self {
+                    rx: None,
+                    last_sent_seq: 0,
+                    eof_sent: false,
+                    batch: Vec::new(),
+                    flush_deadline: None,
+                },
+            );
+        };
+
+        let (backlog, rx) = hub.subscribe_with_backlog();
+        let last_sent_seq = backlog.last_seq;
+        let eof_sent = backlog.eof;
+        (
+            Some(backlog),
+            Self {
+                rx: if eof_sent { None } else { Some(rx) },
+                last_sent_seq,
+                eof_sent,
+                batch: if eof_sent {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(PIPE_BATCH_MAX_FRAMES)
+                },
+                flush_deadline: None,
+            },
+        )
+    }
+
+    fn push_frame(&mut self, frame: SharedPipeFrame) {
+        Self::push_frame_fields(
+            &mut self.last_sent_seq,
+            &mut self.batch,
+            &mut self.flush_deadline,
+            frame,
+        );
+    }
+
+    fn push_frame_fields(
+        last_sent_seq: &mut u64,
+        batch: &mut Vec<SharedPipeFrame>,
+        flush_deadline: &mut Option<Instant>,
+        frame: SharedPipeFrame,
+    ) {
+        if frame.seq <= *last_sent_seq {
+            return;
+        }
+        *last_sent_seq = frame.seq;
+        if batch.is_empty() {
+            *flush_deadline = Some(Instant::now() + PIPE_BATCH_WINDOW);
+        }
+        batch.push(frame);
+    }
+
+    async fn flush(&mut self, sender: &mut WsSender) -> Result<(), axum::Error> {
+        self.flush_deadline = None;
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let frames = std::mem::take(&mut self.batch);
+        send_json(sender, &DirectServerMessage::PipeChunk { frames }).await
+    }
+
+    async fn handle_event(
+        &mut self,
+        event: Result<PipeEvent, broadcast::error::RecvError>,
+        sender: &mut WsSender,
+    ) -> Result<(), axum::Error> {
+        match event {
+            Ok(PipeEvent::Frame(frame)) => {
+                self.push_frame(frame);
+                self.drain_ready(sender).await
+            }
+            Ok(PipeEvent::Eof { total_frames }) => {
+                self.flush(sender).await?;
+                self.send_eof_once(total_frames, sender).await?;
+                self.rx = None;
+                Ok(())
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped_frames)) => {
+                self.flush(sender).await?;
+                send_json(sender, &DirectServerMessage::PipeLagged { skipped_frames }).await
+            }
+            Err(broadcast::error::RecvError::Closed) => {
+                self.flush(sender).await?;
+                self.rx = None;
+                Ok(())
+            }
+        }
+    }
+
+    async fn drain_ready(&mut self, sender: &mut WsSender) -> Result<(), axum::Error> {
+        let mut trailing_lagged: Option<u64> = None;
+        let mut trailing_eof: Option<u64> = None;
+        let mut channel_closed = false;
+
+        if let Some(ref mut rx) = self.rx {
+            while self.batch.len() < PIPE_BATCH_MAX_FRAMES {
+                match rx.try_recv() {
+                    Ok(PipeEvent::Frame(frame)) => Self::push_frame_fields(
+                        &mut self.last_sent_seq,
+                        &mut self.batch,
+                        &mut self.flush_deadline,
+                        frame,
+                    ),
+                    Ok(PipeEvent::Eof { total_frames }) => {
+                        trailing_eof = Some(total_frames);
+                        break;
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        trailing_lagged = Some(skipped);
+                        break;
+                    }
+                    Err(broadcast::error::TryRecvError::Closed) => {
+                        channel_closed = true;
+                        break;
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        if self.batch.len() >= PIPE_BATCH_MAX_FRAMES
+            || trailing_lagged.is_some()
+            || trailing_eof.is_some()
+            || channel_closed
+        {
+            self.flush(sender).await?;
+        }
+
+        if let Some(skipped_frames) = trailing_lagged {
+            send_json(sender, &DirectServerMessage::PipeLagged { skipped_frames }).await?;
+        }
+
+        if let Some(total_frames) = trailing_eof {
+            self.send_eof_once(total_frames, sender).await?;
+            self.rx = None;
+        } else if channel_closed {
+            self.rx = None;
+        }
+
+        Ok(())
+    }
+
+    async fn send_eof_once(
+        &mut self,
+        total_frames: u64,
+        sender: &mut WsSender,
+    ) -> Result<(), axum::Error> {
+        if self.eof_sent {
+            return Ok(());
+        }
+        self.eof_sent = true;
+        send_json(sender, &DirectServerMessage::PipeEof { total_frames }).await
+    }
 }
 
 pub async fn ws_upgrade(
@@ -57,6 +248,7 @@ pub async fn ws_upgrade(
 async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: PeerInfo) {
     // Subscribe BEFORE snapshotting so no live events are missed between sync and stream.
     let mut events_rx = state.events.subscribe();
+    let (pipe_backlog, mut pipe_ws) = PipeWsState::init(state.pipe.as_ref());
     let cancel = state.lifecycle.cancel_token();
     let (mut sender, mut receiver) = socket.split();
 
@@ -89,9 +281,39 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
         }
     }
 
+    if let Some(backlog) = pipe_backlog
+        && send_json(
+            &mut sender,
+            &DirectServerMessage::PipeBacklog {
+                frames: backlog.frames,
+                last_seq: backlog.last_seq,
+                eof: backlog.eof,
+            },
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+
     loop {
         tokio::select! {
             biased;
+            () = cancel.cancelled() => {
+                let _ = pipe_ws.flush(&mut sender).await;
+                if let Some(reason) = state.lifecycle.shutdown_reason() {
+                    let _ = send_json(
+                        &mut sender,
+                        &ServerEvent::SessionClosing {
+                            reason: reason.as_str().to_owned(),
+                            grace_ms: GRACEFUL_DRAIN_MS,
+                        },
+                    )
+                    .await;
+                }
+                let _ = sender.send(Message::Close(None)).await;
+                break;
+            }
             event = events_rx.recv() => {
                 match event {
                     Ok(server_event) => {
@@ -101,6 +323,9 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
                             continue;
                         }
                         let is_closing = matches!(server_event, ServerEvent::SessionClosing { .. });
+                        if is_closing && pipe_ws.flush(&mut sender).await.is_err() {
+                            break;
+                        }
                         if send_json(&mut sender, &server_event).await.is_err() {
                             break;
                         }
@@ -127,20 +352,6 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            () = cancel.cancelled() => {
-                if let Some(reason) = state.lifecycle.shutdown_reason() {
-                    let _ = send_json(
-                        &mut sender,
-                        &ServerEvent::SessionClosing {
-                            reason: reason.as_str().to_owned(),
-                            grace_ms: GRACEFUL_DRAIN_MS,
-                        },
-                    )
-                    .await;
-                }
-                let _ = sender.send(Message::Close(None)).await;
-                break;
-            }
             inbound = receiver.next() => {
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
@@ -162,7 +373,33 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
                     }
                 }
             }
+            () = wait_pipe_deadline(pipe_ws.flush_deadline) => {
+                if pipe_ws.flush(&mut sender).await.is_err() {
+                    break;
+                }
+            }
+            pipe_evt = recv_pipe_event(&mut pipe_ws.rx) => {
+                if pipe_ws.handle_event(pipe_evt, &mut sender).await.is_err() {
+                    break;
+                }
+            }
         }
+    }
+}
+
+async fn wait_pipe_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_pipe_event(
+    rx: &mut Option<broadcast::Receiver<PipeEvent>>,
+) -> Result<PipeEvent, broadcast::error::RecvError> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -170,7 +407,7 @@ async fn handle_client_text(
     raw: &str,
     state: &AppState,
     peer: &PeerInfo,
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    sender: &mut WsSender,
 ) -> Result<(), axum::Error> {
     let parsed: ClientMessage = match serde_json::from_str(raw) {
         Ok(msg) => msg,
@@ -274,12 +511,31 @@ async fn handle_client_text(
     }
 }
 
-async fn send_json<T: Serialize>(
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    value: &T,
-) -> Result<(), axum::Error> {
+async fn send_json<T: Serialize>(sender: &mut WsSender, value: &T) -> Result<(), axum::Error> {
     let Ok(text) = serde_json::to_string(value) else {
         return Ok(());
     };
     sender.send(Message::Text(text.into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_ws_state_init_drops_rx_and_batch_when_backlog_already_eof() {
+        let hub = Arc::new(PipeHub::new(16, 1024));
+        hub.push_line("first".to_owned());
+
+        let (backlog_active, ws_active) = PipeWsState::init(Some(&hub));
+        assert!(!backlog_active.unwrap().eof);
+        assert!(ws_active.rx.is_some());
+        assert!(ws_active.batch.capacity() >= PIPE_BATCH_MAX_FRAMES);
+
+        hub.mark_eof();
+        let (backlog_eof, ws_eof) = PipeWsState::init(Some(&hub));
+        assert!(backlog_eof.unwrap().eof);
+        assert!(ws_eof.rx.is_none());
+        assert_eq!(ws_eof.batch.capacity(), 0);
+    }
 }
