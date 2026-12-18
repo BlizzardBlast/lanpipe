@@ -125,6 +125,10 @@ async fn run_session(
     listener: TcpListener,
     local_addr: SocketAddr,
 ) -> anyhow::Result<()> {
+    if let Some(ref pipe_hub) = state.pipe {
+        lanpipe::pipe::spawn_stdin_reader(Arc::clone(pipe_hub), state.lifecycle.clone());
+    }
+
     let router = build_router(state.clone());
     let (_, server_task) = spawn_workspace_server(listener, router, state.clone())
         .context("failed to start workspace server")?;

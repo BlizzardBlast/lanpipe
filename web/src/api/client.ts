@@ -13,6 +13,7 @@ export interface SessionLimits {
   max_upload_bytes: number;
   remaining_upload_bytes: number;
   max_scratchpad_item_bytes: number;
+  pipe_buffer_lines?: number;
   on_conflict: "rename" | "overwrite" | "reject";
 }
 

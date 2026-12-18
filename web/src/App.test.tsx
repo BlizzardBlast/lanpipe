@@ -652,4 +652,197 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       );
     });
   });
+
+  it("activates PipeView in pipe_out mode, renders ANSI safely, shows lag/EOF, filters, and exports .log (FR-4.1/4.2/4.3)", async () => {
+    const manifest = mockManifest({
+      primary_tab: "pipe",
+      capabilities: {
+        send: false,
+        drop: false,
+        pipe_out: true,
+        recv: false,
+        scratchpad: true,
+        proxy: false,
+      },
+      limits: {
+        max_upload_bytes: 0,
+        remaining_upload_bytes: 0,
+        max_scratchpad_item_bytes: 65536,
+        pipe_buffer_lines: 5000,
+        on_conflict: "rename",
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify(manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const createObjectUrlMock = vi.fn(() => "blob:lanpipe-log");
+    const revokeObjectUrlMock = vi.fn();
+    vi.stubGlobal("URL", {
+      createObjectURL: createObjectUrlMock,
+      revokeObjectURL: revokeObjectUrlMock,
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(FakeWebSocket.instances).toHaveLength(1);
+    });
+    const ws = FakeWebSocket.instances[0];
+    ws.onopen?.();
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "pipe_backlog",
+        payload: {
+          frames: [
+            {
+              seq: 1,
+              ts_ms: 1765941200000,
+              text: "\x1b[32mOK\x1b[0m <script>alert(1)</script>",
+            },
+            {
+              seq: 2,
+              ts_ms: 1765941200010,
+              text: "\x1b[31mFAIL\x1b[0m build step 2",
+            },
+          ],
+          last_seq: 2,
+          eof: false,
+        },
+      }),
+    });
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "pipe_lagged",
+        payload: { skipped_frames: 1420 },
+      }),
+    });
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "pipe_chunk",
+        payload: {
+          frames: [{ seq: 3, ts_ms: 1765941200050, text: "WARN timeout 42ms" }],
+        },
+      }),
+    });
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "pipe_eof",
+        payload: { total_frames: 1423 },
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("<script>alert(1)</script>");
+      expect(container.textContent).toContain("Skipped 1,420 lines due to slow connection");
+      expect(container.textContent).toContain("WARN timeout 42ms");
+      expect(container.textContent).toContain(
+        "Stream ended (EOF) — logs remain searchable until session closes",
+      );
+    });
+
+    // Strict XSS check: no <script> DOM elements were injected.
+    const logEl = container.querySelector('[role="log"]') as HTMLElement;
+    expect(logEl.querySelector("script")).toBeNull();
+    // Green ANSI span rendered via CSS variable.
+    const coloredSpan = Array.from(logEl.querySelectorAll("span")).find(
+      (s) => s.textContent === "OK",
+    );
+    expect(coloredSpan?.getAttribute("style")).toContain("--ansi-green");
+
+    const matchCountEl = container.querySelector(".pipe-match-count") as HTMLElement;
+    expect(matchCountEl.getAttribute("aria-live")).toBe("off");
+
+    // Search + Regex filter
+    const searchInput = container.querySelector(
+      '[aria-label="Search logs"]',
+    ) as HTMLInputElement;
+    const regexBtn = container.querySelector(
+      '[aria-label="Toggle regular expression search"]',
+    ) as HTMLButtonElement;
+    regexBtn.click();
+    searchInput.value = "^WARN\\s+timeout\\s+\\d+ms$";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(matchCountEl.getAttribute("aria-live")).toBe("polite");
+      expect(container.textContent).toContain("1 match");
+      expect(logEl.textContent).toContain("WARN timeout 42ms");
+      expect(logEl.textContent).not.toContain("FAIL build step 2");
+    });
+
+    // Clear search and test Auto-scroll toggle -> scroll handling (CR-P1-002)
+    searchInput.value = "";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(matchCountEl.getAttribute("aria-live")).toBe("off");
+    });
+
+    Object.defineProperty(logEl, "clientHeight", { value: 200, configurable: true });
+    Object.defineProperty(logEl, "scrollHeight", { value: 1000, configurable: true });
+    const autoScrollBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Auto-scroll",
+    ) as HTMLButtonElement;
+    // Immediately toggle Auto-scroll off before setTimeout(0) reset fires; scroll events must still work.
+    autoScrollBtn.click();
+    await vi.waitFor(() => {
+      expect(autoScrollBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(container.textContent).toContain("Jump to live ↓");
+    });
+    logEl.scrollTop = 800; // Scrolled to bottom (1000 - 800 - 200 <= 8)
+    logEl.dispatchEvent(new Event("scroll"));
+    await vi.waitFor(() => {
+      expect(autoScrollBtn.getAttribute("aria-pressed")).toBe("true");
+    });
+    logEl.scrollTop = 100; // Manual scroll up pauses auto-scroll
+    logEl.dispatchEvent(new Event("scroll"));
+    await vi.waitFor(() => {
+      expect(autoScrollBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(container.textContent).toContain("Jump to live ↓");
+    });
+
+    // Switching tabs preserves logs when returning to Logs tab
+    const scratchTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+      (b) => b.textContent === "Scratchpad",
+    ) as HTMLButtonElement;
+    scratchTab.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Ephemeral Scratchpad");
+    });
+    const logsTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+      (b) => b.textContent === "Logs",
+    ) as HTMLButtonElement;
+    logsTab.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Stream ended (EOF)");
+    });
+
+    // Export plain .log triggers Blob creation without navigating jsdom, and revokes URL on unmount
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+    const downloadBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Download .log",
+    ) as HTMLButtonElement;
+    downloadBtn.click();
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+
+    // Switching away unmounts PipeView and revokes any pending Blob URL immediately
+    scratchTab.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Ephemeral Scratchpad");
+    });
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith("blob:lanpipe-log");
+  });
 });
