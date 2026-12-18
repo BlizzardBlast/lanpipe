@@ -8,9 +8,15 @@ import {
   type SessionCapabilities,
   type SessionManifest,
 } from "./api/client";
+import {
+  TusUploadQueue,
+  type TusUploadItem,
+  type TusUploadSnapshot,
+} from "./api/tus";
 import { LanpipeSocket, type ConnectionState, type ScratchItem } from "./api/ws";
 import { formatCountdown, utf8ByteLength } from "./utils/format";
 import { FilesView } from "./views/FilesView";
+import { RecvView } from "./views/RecvView";
 import { ScratchpadView } from "./views/ScratchpadView";
 
 export const MAX_SCRATCHPAD_ITEMS = 500;
@@ -73,11 +79,14 @@ export function App() {
   const [files, setFiles] = useState<FilesResponse>({ shared: [], received: [] });
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
+  const [uploads, setUploads] = useState<TusUploadSnapshot[]>([]);
   const [scratchItems, setScratchItems] = useState<ScratchItem[]>([]);
   const [scratchError, setScratchError] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<string | null>(null);
   const [theme, setTheme] = useState<"auto" | "light" | "dark">("auto");
   const socketRef = useRef<LanpipeSocket | null>(null);
+  const uploadQueueRef = useRef<TusUploadQueue | null>(null);
+  const refreshSessionRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const root = document.documentElement;
@@ -90,6 +99,23 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let refreshing = false;
+
+    function refreshSession() {
+      if (cancelled || refreshing) return;
+      refreshing = true;
+      void fetchSession()
+        .then((fresh) => {
+          if (!cancelled) setSession(fresh);
+        })
+        .catch(() => {
+          // Non-fatal background quota refresh
+        })
+        .finally(() => {
+          refreshing = false;
+        });
+    }
+    refreshSessionRef.current = refreshSession;
 
     async function loadFiles() {
       setFilesLoading(true);
@@ -142,6 +168,23 @@ export function App() {
               case "scratchpad_deleted":
                 setScratchItems((prev) => prev.filter((i) => i.id !== msg.payload.id));
                 break;
+              case "files_updated": {
+                const incoming = msg.payload.received;
+                setFiles((prev) => {
+                  const exists = prev.received.some(
+                    (r) =>
+                      r.rel_path === incoming.rel_path &&
+                      r.completed_at === incoming.completed_at,
+                  );
+                  if (exists) return prev;
+                  return {
+                    ...prev,
+                    received: [incoming, ...prev.received],
+                  };
+                });
+                refreshSession();
+                break;
+              }
               case "error":
                 setScratchError(msg.payload.message);
                 break;
@@ -203,10 +246,41 @@ export function App() {
     void boot();
     return () => {
       cancelled = true;
+      refreshSessionRef.current = () => {};
       socketRef.current?.close();
       socketRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!session || !session.capabilities.drop || session.read_only) {
+      uploadQueueRef.current?.dispose();
+      uploadQueueRef.current = null;
+      setUploads([]);
+      return;
+    }
+
+    const queue = new TusUploadQueue(
+      session.session_id,
+      (snapshots) => setUploads(snapshots),
+      2,
+      () => refreshSessionRef.current(),
+    );
+    uploadQueueRef.current = queue;
+    return () => {
+      queue.dispose();
+      if (uploadQueueRef.current === queue) {
+        uploadQueueRef.current = null;
+      }
+      setUploads([]);
+    };
+  }, [session?.session_id, session?.capabilities.drop, session?.read_only]);
+
+  useEffect(() => {
+    if (connState === "closed") {
+      uploadQueueRef.current?.dispose();
+    }
+  }, [connState]);
 
   useEffect(() => {
     if (!session?.expires_at) {
@@ -300,7 +374,7 @@ export function App() {
         ) : !session ? (
           <div class="empty-state">Connecting to lanpipe session…</div>
         ) : session.capabilities.recv ? (
-          <div class="empty-state">Reverse Pipe (recv) UI arrives in Milestone M2.</div>
+          <RecvView sessionClosed={connState === "closed"} />
         ) : activeTab === "files" ? (
           <FilesView
             shared={files.shared}
@@ -308,8 +382,17 @@ export function App() {
             canSend={session.capabilities.send}
             canDrop={session.capabilities.drop}
             readOnly={session.read_only}
+            sessionClosed={connState === "closed"}
+            remainingUploadBytes={session.limits.remaining_upload_bytes}
+            onConflict={session.limits.on_conflict}
             loading={filesLoading}
             error={filesError}
+            uploads={uploads}
+            onEnqueue={(items: TusUploadItem[]) => uploadQueueRef.current?.enqueue(items)}
+            onPause={(id: string) => uploadQueueRef.current?.pause(id)}
+            onResume={(id: string) => uploadQueueRef.current?.resume(id)}
+            onCancel={(id: string) => uploadQueueRef.current?.cancel(id)}
+            onClearFinished={() => uploadQueueRef.current?.clearFinished()}
           />
         ) : activeTab === "scratchpad" ? (
           <ScratchpadView

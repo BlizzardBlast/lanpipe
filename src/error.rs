@@ -49,6 +49,15 @@ pub enum AppError {
     #[error("{0}")]
     OffsetMismatch(String),
 
+    #[error("{0}")]
+    PreconditionFailed(String),
+
+    #[error("{0}")]
+    UnsupportedMediaType(String),
+
+    #[error("{0}")]
+    InsufficientStorage(String),
+
     #[error("internal server error")]
     Internal(String),
 }
@@ -63,7 +72,10 @@ impl AppError {
             Self::ConflictPolicyReject(_)
             | Self::RecvAlreadyClaimed(_)
             | Self::OffsetMismatch(_) => StatusCode::CONFLICT,
+            Self::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             Self::QuotaExceeded(_) | Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::InsufficientStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -81,6 +93,9 @@ impl AppError {
             Self::QuotaExceeded(_) => "QUOTA_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::OffsetMismatch(_) => "OFFSET_MISMATCH",
+            Self::PreconditionFailed(_) => "PRECONDITION_FAILED",
+            Self::UnsupportedMediaType(_) => "UNSUPPORTED_MEDIA_TYPE",
+            Self::InsufficientStorage(_) => "INSUFFICIENT_STORAGE",
             Self::Internal(_) => "INTERNAL_ERROR",
         }
     }
@@ -98,7 +113,10 @@ impl AppError {
             | Self::RecvAlreadyClaimed(msg)
             | Self::QuotaExceeded(msg)
             | Self::PayloadTooLarge(msg)
-            | Self::OffsetMismatch(msg) => msg.as_str(),
+            | Self::OffsetMismatch(msg)
+            | Self::PreconditionFailed(msg)
+            | Self::UnsupportedMediaType(msg)
+            | Self::InsufficientStorage(msg) => msg.as_str(),
         }
     }
 }

@@ -290,6 +290,16 @@ impl Cli {
             }
         }
 
+        if let Some(ref drop_dir) = self.drop
+            && drop_dir.exists()
+            && !drop_dir.is_dir()
+        {
+            return Err(CliValidationError::InvalidUsage(format!(
+                "--drop path exists and is not a directory: {}",
+                drop_dir.display()
+            )));
+        }
+
         let mut proxies = Vec::with_capacity(self.proxy.len());
         let mut seen_proxy_names = HashSet::new();
         for raw in &self.proxy {
@@ -593,5 +603,16 @@ mod tests {
             compute_quota_from_available_bytes(None, Some(500 * 1024 * 1024 * 1024)),
             DEFAULT_MAX_UPLOAD_CAP_BYTES
         );
+    }
+
+    #[test]
+    fn rejects_drop_path_pointing_to_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let cli = Cli::try_parse_from(["lanpipe", "--drop", file.to_str().unwrap()]).unwrap();
+        let err = cli.resolve_config(true).unwrap_err();
+        assert!(err.to_string().contains("not a directory"));
     }
 }
