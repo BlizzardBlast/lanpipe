@@ -9,6 +9,8 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::transfer::path_guard::STAGING_DIR_NAME;
+
 pub const MAX_DIR_WALK_DEPTH: usize = 64;
 
 const BASE62_ALPHABET: &[u8; 62] =
@@ -175,6 +177,13 @@ fn count_safe_directory_files(canonical_root: &Path) -> u64 {
             continue;
         };
         for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if name
+                .to_string_lossy()
+                .eq_ignore_ascii_case(STAGING_DIR_NAME)
+            {
+                continue;
+            }
             let path = entry.path();
             let Ok(sym_meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -238,5 +247,19 @@ mod tests {
         assert_eq!(list[1].size, None);
         assert_eq!(list[1].item_count, Some(2));
         assert_eq!(list[1].mime, "application/zip");
+    }
+
+    #[test]
+    fn skips_lanpipe_staging_directory_in_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("drop_and_send");
+        let staging = shared.join(STAGING_DIR_NAME);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(shared.join("public.txt"), b"ok").unwrap();
+        fs::write(staging.join("secret.part"), b"partial").unwrap();
+
+        let reg = ResourceRegistry::from_paths(&[shared]).unwrap();
+        let list = reg.list_descriptors();
+        assert_eq!(list[0].item_count, Some(1));
     }
 }

@@ -164,6 +164,10 @@ async fn run_session(
         .await
         .context("workspace server exited abnormally")?;
 
+    if let Some(err) = state.recv.as_ref().and_then(|r| r.take_fatal_error()) {
+        return Err(anyhow::anyhow!("receive stream failed: {err}"));
+    }
+
     if !state.config.quiet {
         let reason = state
             .lifecycle

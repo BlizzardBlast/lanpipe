@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use serde::Serialize;
+use tokio::io::AsyncWrite;
 use tokio::sync::{Semaphore, broadcast};
 use uuid::Uuid;
 
@@ -10,7 +11,7 @@ use crate::cli::SessionConfig;
 use crate::lifecycle::LifecycleCoordinator;
 use crate::net::interfaces::NetworkState;
 use crate::scratchpad::{ScratchItem, ScratchpadStore};
-use crate::transfer::{ReceivedFileRecord, ResourceRegistry};
+use crate::transfer::{ReceivedFileRecord, RecvGate, ResourceRegistry, UploadManager};
 
 pub const MAX_CONCURRENT_TRANSFERS: usize = 8;
 pub const EVENTS_CHANNEL_CAPACITY: usize = 256;
@@ -55,6 +56,8 @@ pub struct AppState {
     pub network: NetworkState,
     pub origin_policy: OriginPolicy,
     pub resources: ResourceRegistry,
+    pub uploads: Option<Arc<UploadManager>>,
+    pub recv: Option<Arc<RecvGate>>,
     pub received_files: RwLock<Vec<ReceivedFileRecord>>,
     pub scratchpad: Option<ScratchpadStore>,
     pub proxies: RwLock<Vec<ProxyStatus>>,
@@ -65,10 +68,36 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: SessionConfig) -> Result<Arc<Self>, std::io::Error> {
+        let recv = config
+            .capabilities
+            .recv
+            .then(|| Arc::new(RecvGate::new_stdout()));
+        Self::build(config, recv)
+    }
+
+    /// Constructs `AppState` with a custom async writer for `lanpipe recv` (for in-process tests).
+    pub fn with_recv_writer<W: AsyncWrite + Unpin + Send + 'static>(
+        config: SessionConfig,
+        writer: W,
+    ) -> Result<Arc<Self>, std::io::Error> {
+        let recv = Some(Arc::new(RecvGate::with_writer(writer)));
+        Self::build(config, recv)
+    }
+
+    fn build(
+        config: SessionConfig,
+        recv: Option<Arc<RecvGate>>,
+    ) -> Result<Arc<Self>, std::io::Error> {
         let auth = AuthService::generate()?;
         let network = NetworkState::discover(config.bind_ip);
         let origin_policy = OriginPolicy::new(config.tls, network.allowed_hosts().to_vec());
         let resources = ResourceRegistry::from_paths(&config.send_paths)?;
+        let uploads = config
+            .drop_dir
+            .as_deref()
+            .map(|dir| UploadManager::new(dir, config.max_upload_bytes))
+            .transpose()?
+            .map(Arc::new);
         let scratchpad = config.capabilities.scratchpad.then(ScratchpadStore::new);
         let (events, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
         let lifecycle = LifecycleCoordinator::new(events.clone());
@@ -80,6 +109,8 @@ impl AppState {
             network,
             origin_policy,
             resources,
+            uploads,
+            recv,
             received_files: RwLock::new(Vec::new()),
             scratchpad,
             proxies: RwLock::new(Vec::new()),
@@ -99,7 +130,9 @@ impl AppState {
 
     #[must_use]
     pub fn remaining_upload_bytes(&self) -> u64 {
-        self.config.max_upload_bytes
+        self.uploads
+            .as_ref()
+            .map_or(self.config.max_upload_bytes, |u| u.remaining_quota_bytes())
     }
 
     /// Strict RFC 6454 Origin verification (`SEC-4`).

@@ -1,3 +1,5 @@
+import type { ReceivedFileRecord } from "./client";
+
 export interface ScratchItem {
   id: string;
   text: string;
@@ -10,6 +12,7 @@ export type ServerWsMessage =
   | { type: "scratchpad_sync"; payload: { items: ScratchItem[] } }
   | { type: "scratchpad_added"; payload: { item: ScratchItem } }
   | { type: "scratchpad_deleted"; payload: { id: string } }
+  | { type: "files_updated"; payload: { received: ReceivedFileRecord } }
   | {
       type: "session_closing";
       payload: { reason: string; grace_ms: number };

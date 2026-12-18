@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::FromRef;
+use axum::extract::{DefaultBodyLimit, FromRef};
+use axum::http::{HeaderName, HeaderValue};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, head, options, post};
 use axum_server::Handle;
 use tokio::task::JoinHandle;
 use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::auth::middleware::{
     apply_security_headers, enforce_read_only_middleware, require_auth_middleware,
@@ -25,6 +27,7 @@ use crate::auth::{AuthMiddlewareState, OriginPolicy, ReadOnlyGuard};
 use crate::error::AppError;
 use crate::lifecycle::ShutdownReason;
 use crate::state::AppState;
+use crate::transfer::{recv, tus};
 
 pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -39,6 +42,20 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
     let origin_policy = OriginPolicy::from_ref(&state);
     let auth_state = AuthMiddlewareState::from_ref(&state);
 
+    let uploads_router = Router::new()
+        .route("/", options(tus::tus_options).post(tus::tus_create))
+        .route(
+            "/{id}",
+            head(tus::tus_head)
+                .patch(tus::tus_patch)
+                .delete(tus::tus_delete),
+        )
+        .layer(DefaultBodyLimit::disable())
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static(tus::HEADER_TUS_RESUMABLE),
+            HeaderValue::from_static(tus::TUS_VERSION),
+        ));
+
     let api_router = Router::new()
         .route("/session", get(routes::get_session))
         .route("/files", get(routes::list_files))
@@ -46,6 +63,11 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
             "/files/{id}",
             get(routes::download_file).head(routes::download_file),
         )
+        .route(
+            "/receive",
+            post(recv::receive_payload).layer(DefaultBodyLimit::disable()),
+        )
+        .nest("/uploads", uploads_router)
         .fallback(routes::api_not_found)
         .layer(middleware::from_fn_with_state(
             read_only,
@@ -114,6 +136,10 @@ pub fn spawn_workspace_server(
 ) -> io::Result<(SocketAddr, JoinHandle<io::Result<()>>)> {
     let local_addr = listener.local_addr()?;
     state.register_bound_port(local_addr.port());
+
+    if let Some(ref uploads) = state.uploads {
+        uploads.spawn_eviction_task(&state.lifecycle);
+    }
 
     let handle: Handle<SocketAddr> = Handle::new();
     state.lifecycle.register_server_handle(handle.clone());

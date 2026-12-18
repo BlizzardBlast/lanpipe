@@ -14,6 +14,7 @@ use crate::error::AppError;
 use crate::lifecycle::ShutdownReason;
 use crate::state::AppState;
 use crate::transfer::download::{STREAM_CHUNK_SIZE, content_disposition_attachment};
+use crate::transfer::path_guard::STAGING_DIR_NAME;
 use crate::transfer::registry::{MAX_DIR_WALK_DEPTH, ResourceEntry};
 
 const ZIP_DUPLEX_CAPACITY: usize = 256 * 1024;
@@ -110,6 +111,9 @@ async fn write_directory_zip(
         let mut children: Vec<(String, PathBuf)> = Vec::new();
         while let Ok(Some(entry)) = read_dir.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case(STAGING_DIR_NAME) {
+                continue;
+            }
             children.push((name, entry.path()));
         }
         // Sort descending before pushing onto LIFO stack so entries stream in ascending order.
@@ -254,5 +258,35 @@ mod tests {
             .read_to_string(&mut content)
             .unwrap();
         assert_eq!(content, "still readable");
+    }
+
+    #[tokio::test]
+    async fn zip_stream_excludes_lanpipe_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shared");
+        let staging = root.join(STAGING_DIR_NAME);
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(root.join("visible.txt"), b"hello").unwrap();
+        std::fs::write(staging.join("in_flight.part"), b"secret").unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+
+        let (events_tx, _) = broadcast::channel(8);
+        let lifecycle = LifecycleCoordinator::new(events_tx);
+        let (writer, mut reader) = tokio::io::duplex(ZIP_DUPLEX_CAPACITY);
+
+        let producer = tokio::spawn(async move {
+            write_directory_zip(writer, &canonical_root, &lifecycle)
+                .await
+                .unwrap();
+        });
+
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        producer.await.unwrap();
+
+        let mut archive = async_zip_test::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert!(archive.by_name("visible.txt").is_ok());
+        assert!(archive.by_name(".lanpipe-staging/in_flight.part").is_err());
     }
 }

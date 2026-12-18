@@ -338,4 +338,318 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       expect(container.querySelector('[role="dialog"]')).toBeNull();
     });
   });
+
+  it("updates Recently Received list and refreshes authoritative quota on files_updated WS event (CR-P2-002)", async () => {
+    const initialManifest = mockManifest({
+      primary_tab: "files",
+      capabilities: {
+        send: false,
+        drop: true,
+        pipe_out: false,
+        recv: false,
+        scratchpad: true,
+        proxy: false,
+      },
+      limits: {
+        max_upload_bytes: 10 * 1024,
+        remaining_upload_bytes: 10 * 1024,
+        max_scratchpad_item_bytes: 65536,
+        on_conflict: "rename",
+      },
+    });
+    const updatedManifest = mockManifest({
+      ...initialManifest,
+      limits: {
+        ...initialManifest.limits,
+        remaining_upload_bytes: 8 * 1024,
+      },
+    });
+
+    let sessionCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/session") {
+          sessionCalls += 1;
+          const body = sessionCalls === 1 ? initialManifest : updatedManifest;
+          return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ shared: [], received: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(container.textContent).toContain("10.0 KB quota left");
+    });
+
+    const ws = FakeWebSocket.instances[0];
+    ws.onopen?.();
+    const frame = JSON.stringify({
+      type: "files_updated",
+      payload: {
+        received: {
+          name: "photo.jpg",
+          rel_path: "photos/2026/photo.jpg",
+          size: 2048,
+          uploaded_by: "Android Chrome",
+          completed_at: "2026-12-18T00:00:00Z",
+        },
+      },
+    });
+    ws.onmessage?.({ data: frame });
+    // Duplicate delivery must not double-subtract quota or duplicate the list entry
+    ws.onmessage?.({ data: frame });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Recently Received");
+      expect(container.textContent).toContain("photos/2026/photo.jpg");
+      expect(container.textContent).toContain("Android Chrome");
+      expect(container.textContent).toContain("8.0 KB quota left");
+    });
+    expect(container.querySelectorAll('[aria-label="Recently received files"] .file-row')).toHaveLength(1);
+  });
+
+  it("preserves in-flight tus uploads across tab switches without aborting (CR-P1-001)", async () => {
+    const manifest = mockManifest({
+      primary_tab: "files",
+      capabilities: {
+        send: false,
+        drop: true,
+        pipe_out: false,
+        recv: false,
+        scratchpad: true,
+        proxy: false,
+      },
+      limits: {
+        max_upload_bytes: 1024 * 1024,
+        remaining_upload_bytes: 1024 * 1024,
+        max_scratchpad_item_bytes: 65536,
+        on_conflict: "rename",
+      },
+    });
+
+    let patchSignal: AbortSignal | null | undefined;
+    let resolvePatch!: (resp: Response) => void;
+    const patchPromise = new Promise<Response>((resolve) => {
+      resolvePatch = resolve;
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/session") {
+          return new Response(JSON.stringify(manifest), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/files") {
+          return new Response(JSON.stringify({ shared: [], received: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/uploads" && method === "POST") {
+          return new Response(null, {
+            status: 201,
+            headers: { Location: "/api/uploads/u-tab", "Upload-Offset": "0" },
+          });
+        }
+        if (url === "/api/uploads/u-tab" && method === "PATCH") {
+          patchSignal = init?.signal;
+          return patchPromise;
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Select files to upload"]')).not.toBeNull();
+    });
+
+    const input = container.querySelector(
+      '[aria-label="Select files to upload"]',
+    ) as HTMLInputElement;
+    const file = new File([new Uint8Array(128)], "keep-alive.bin", { lastModified: 100 });
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(patchSignal).toBeDefined();
+      expect(container.textContent).toContain("keep-alive.bin");
+    });
+
+    // Switch to Scratchpad tab and back while PATCH is still pending
+    const scratchTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+      (b) => b.textContent === "Scratchpad",
+    ) as HTMLButtonElement;
+    scratchTab.click();
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Ephemeral Scratchpad");
+    });
+    expect(patchSignal?.aborted).toBe(false);
+
+    const filesTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+      (b) => b.textContent === "Files",
+    ) as HTMLButtonElement;
+    filesTab.click();
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("keep-alive.bin");
+    });
+
+    resolvePatch(new Response(null, { status: 204, headers: { "Upload-Offset": "128" } }));
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Completed");
+    });
+  });
+
+  it("renders RecvView without tab bar in recv mode and handles delivery and 409 RECV_ALREADY_CLAIMED", async () => {
+    const manifest = mockManifest({
+      primary_tab: "recv",
+      capabilities: {
+        send: false,
+        drop: false,
+        pipe_out: false,
+        recv: true,
+        scratchpad: false,
+        proxy: false,
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify(manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    class FakeXHR {
+      static nextStatus = 200;
+      static nextResponse = JSON.stringify({ bytes_written: 11 });
+      static lastHeaders: Record<string, string> = {};
+      status = 0;
+      responseText = "";
+      withCredentials = false;
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open() {
+        FakeXHR.lastHeaders = {};
+      }
+      setRequestHeader(k: string, v: string) {
+        FakeXHR.lastHeaders[k] = v;
+      }
+      abort() {
+        this.onabort?.();
+      }
+      send() {
+        this.status = FakeXHR.nextStatus;
+        this.responseText = FakeXHR.nextResponse;
+        this.onload?.();
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Send to Host Terminal");
+    });
+    // No workspace tab bar in recv mode
+    expect(container.querySelector('[aria-label="Workspace sections"]')).toBeNull();
+
+    // Switch to Text tab and send
+    const textTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+      (b) => b.textContent === "Text",
+    ) as HTMLButtonElement;
+    textTab.click();
+
+    await vi.waitFor(() => {
+      expect(container.querySelector("textarea")).not.toBeNull();
+    });
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    textarea.value = "hello world";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const sendBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Send",
+    ) as HTMLButtonElement;
+    await vi.waitFor(() => {
+      expect(sendBtn.disabled).toBe(false);
+    });
+    sendBtn.click();
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Delivered!");
+      expect(container.textContent).toContain("11 bytes");
+    });
+
+    // Render again and simulate 409 RECV_ALREADY_CLAIMED
+    document.body.innerHTML = "";
+    FakeXHR.nextStatus = 409;
+    FakeXHR.nextResponse = JSON.stringify({
+      error: { code: "RECV_ALREADY_CLAIMED", message: "claimed" },
+    });
+
+    const container2 = document.createElement("div");
+    document.body.appendChild(container2);
+    render(<App />, container2);
+
+    await vi.waitFor(() => {
+      expect(container2.textContent).toContain("Send to Host Terminal");
+    });
+    const textTab2 = Array.from(container2.querySelectorAll('[role="tab"]')).find(
+      (b) => b.textContent === "Text",
+    ) as HTMLButtonElement;
+    textTab2.click();
+    await vi.waitFor(() => {
+      expect(container2.querySelector("textarea")).not.toBeNull();
+    });
+    const ta2 = container2.querySelector("textarea") as HTMLTextAreaElement;
+    ta2.value = "second";
+    ta2.dispatchEvent(new Event("input", { bubbles: true }));
+    const sendBtn2 = Array.from(container2.querySelectorAll("button")).find(
+      (b) => b.textContent === "Send",
+    ) as HTMLButtonElement;
+    await vi.waitFor(() => {
+      expect(sendBtn2.disabled).toBe(false);
+    });
+    sendBtn2.click();
+
+    await vi.waitFor(() => {
+      expect(container2.textContent).toContain(
+        "Another device already sent data to this session.",
+      );
+    });
+  });
 });
