@@ -157,8 +157,8 @@ pub async fn download_file(
     };
 
     match entry.kind {
-        ResourceKind::File => serve_file(&state, entry, &method, &headers).await,
-        ResourceKind::Directory => serve_directory_zip(&state, entry, &method).await,
+        ResourceKind::File => serve_file(&state, &entry, &method, &headers).await,
+        ResourceKind::Directory => serve_directory_zip(&state, &entry, &method).await,
     }
 }
 

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_CHUNK_SIZE,
+  MAX_CHUNK_SIZE,
   MIN_CHUNK_SIZE,
   TusUploadQueue,
   buildStorageKey,
@@ -78,6 +79,7 @@ describe("tus resumable upload client", () => {
       `PATCH:${DEFAULT_CHUNK_SIZE}`,
     ]);
     expect(latest[0]?.uploadedBytes).toBe(size);
+    expect(latest[0]?.chunkSize).toBe(MAX_CHUNK_SIZE);
     expect(sessionStorage.getItem(key)).toBeNull();
     queue.dispose();
   });

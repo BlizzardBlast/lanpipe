@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use parking_lot::RwLock;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::Serialize;
@@ -12,6 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::transfer::path_guard::STAGING_DIR_NAME;
 
 pub const MAX_DIR_WALK_DEPTH: usize = 64;
+pub const MAX_RECEIVED_RESOURCES: usize = 1000;
 
 const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -49,6 +51,8 @@ pub struct ResourceDescriptor {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReceivedFileRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub rel_path: String,
     pub size: u64,
@@ -56,11 +60,18 @@ pub struct ReceivedFileRecord {
     pub completed_at: String,
 }
 
+#[derive(Debug, Default)]
+struct ReceivedResourceIndex {
+    order: VecDeque<String>,
+    entries: HashMap<String, ResourceEntry>,
+}
+
 /// Maps opaque random `ResourceId`s to canonical host paths (`SEC-2`).
 #[derive(Debug, Default)]
 pub struct ResourceRegistry {
     entries: Vec<ResourceEntry>,
     by_id: HashMap<String, usize>,
+    received: RwLock<ReceivedResourceIndex>,
 }
 
 impl ResourceRegistry {
@@ -110,12 +121,69 @@ impl ResourceRegistry {
             });
         }
 
-        Ok(Self { entries, by_id })
+        Ok(Self {
+            entries,
+            by_id,
+            received: RwLock::new(ReceivedResourceIndex::default()),
+        })
     }
 
     #[must_use]
-    pub fn get(&self, id: &str) -> Option<&ResourceEntry> {
-        self.by_id.get(id).and_then(|&idx| self.entries.get(idx))
+    pub fn get(&self, id: &str) -> Option<ResourceEntry> {
+        if let Some(entry) = self.by_id.get(id).and_then(|&idx| self.entries.get(idx)) {
+            return Some(entry.clone());
+        }
+        self.received.read().entries.get(id).cloned()
+    }
+
+    /// Registers a completed drop upload under a fresh opaque `d_` `ResourceId` so peers can
+    /// download it via `/api/files/{id}` without exposing arbitrary filesystem paths (`SEC-2`).
+    pub fn register_received_file(
+        &self,
+        canonical_path: PathBuf,
+        name: String,
+        size: u64,
+    ) -> io::Result<String> {
+        self.register_received_file_with_cap(canonical_path, name, size, MAX_RECEIVED_RESOURCES)
+    }
+
+    fn register_received_file_with_cap(
+        &self,
+        canonical_path: PathBuf,
+        name: String,
+        size: u64,
+        max_entries: usize,
+    ) -> io::Result<String> {
+        let mime = mime_guess::from_path(&canonical_path)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_owned();
+        let mut received = self.received.write();
+        let id = generate_unique_id("d_", |candidate| {
+            self.by_id.contains_key(candidate) || received.entries.contains_key(candidate)
+        })?;
+        while received.order.len() >= max_entries.max(1) {
+            if let Some(oldest) = received.order.pop_front() {
+                received.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        received.order.push_back(id.clone());
+        received.entries.insert(
+            id.clone(),
+            ResourceEntry {
+                id: id.clone(),
+                name,
+                kind: ResourceKind::File,
+                canonical_path,
+                size: Some(size),
+                item_count: None,
+                mime,
+                modified_at: Some(OffsetDateTime::now_utc()),
+            },
+        );
+        Ok(id)
     }
 
     #[must_use]
@@ -146,18 +214,22 @@ impl ResourceRegistry {
 }
 
 fn generate_unique_resource_id(existing: &HashMap<String, usize>) -> io::Result<String> {
+    generate_unique_id("r_", |candidate| existing.contains_key(candidate))
+}
+
+fn generate_unique_id(prefix: &str, mut exists: impl FnMut(&str) -> bool) -> io::Result<String> {
     for _ in 0..8 {
         let mut bytes = [0u8; 16];
         OsRng
             .try_fill_bytes(&mut bytes)
             .map_err(|e| io::Error::other(format!("OS CSPRNG failure: {e}")))?;
 
-        let mut id = String::with_capacity(18);
-        id.push_str("r_");
+        let mut id = String::with_capacity(prefix.len() + 16);
+        id.push_str(prefix);
         for b in bytes {
             id.push(BASE62_ALPHABET[usize::from(b) % BASE62_ALPHABET.len()] as char);
         }
-        if !existing.contains_key(&id) {
+        if !exists(&id) {
             return Ok(id);
         }
     }
@@ -261,5 +333,29 @@ mod tests {
         let reg = ResourceRegistry::from_paths(&[shared]).unwrap();
         let list = reg.list_descriptors();
         assert_eq!(list[0].item_count, Some(1));
+    }
+
+    #[test]
+    fn registers_received_files_with_opaque_ids_and_enforces_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ResourceRegistry::from_paths(&[]).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let path = dir.path().join(format!("drop-{i}.txt"));
+            fs::write(&path, format!("payload-{i}")).unwrap();
+            let id = reg
+                .register_received_file_with_cap(path, format!("drop-{i}.txt"), 9, 2)
+                .unwrap();
+            assert!(id.starts_with("d_"));
+            assert_eq!(id.len(), 18);
+            ids.push(id);
+        }
+        // Received files must not leak into CLI-shared descriptors.
+        assert!(reg.list_descriptors().is_empty());
+        // Oldest entries are evicted once cap is exceeded.
+        assert!(reg.get(&ids[0]).is_none());
+        assert!(reg.get(&ids[1]).is_none());
+        assert_eq!(reg.get(&ids[2]).unwrap().name, "drop-2.txt");
+        assert_eq!(reg.get(&ids[3]).unwrap().name, "drop-3.txt");
     }
 }

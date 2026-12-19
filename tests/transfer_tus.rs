@@ -336,6 +336,31 @@ async fn tus_options_and_multi_chunk_upload_verifies_sha256_and_ws_broadcast() {
         .unwrap();
     assert_eq!(files_resp["received"].as_array().unwrap().len(), 1);
     assert_eq!(files_resp["received"][0]["name"], "firmware.bin");
+    let received_id = files_resp["received"][0]["id"]
+        .as_str()
+        .expect("received file id");
+    assert!(received_id.starts_with("d_"));
+    assert_eq!(
+        ws_event["payload"]["received"]["id"].as_str(),
+        Some(received_id)
+    );
+
+    // Peers can download completed dropped files via opaque ResourceId (/api/files/{id}).
+    let dl_resp = client
+        .get(format!("{}/api/files/{received_id}", server.base_url()))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .expect("GET dropped file");
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let disp = dl_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(disp.starts_with("attachment;"));
+    let dl_bytes = dl_resp.bytes().await.expect("dropped file bytes");
+    assert_eq!(dl_bytes.as_ref(), payload.as_slice());
 
     server.shutdown().await;
 }

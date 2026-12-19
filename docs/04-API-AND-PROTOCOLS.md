@@ -19,7 +19,7 @@
   ```
 * **Standard Error Codes:** `UNAUTHORIZED`, `FORBIDDEN_READ_ONLY`, `FORBIDDEN_ORIGIN`, `NOT_FOUND`, `BAD_PATH`, `CONFLICT_POLICY_REJECT`, `RECV_ALREADY_CLAIMED`, `QUOTA_EXCEEDED`, `PAYLOAD_TOO_LARGE`, `OFFSET_MISMATCH`, `INTERNAL_ERROR`.
 * **Session Cookie:** `lanpipe_sid=<peer_id>.<issued_unix>.<hmac_sha256_b64url>`
-  * Attributes: `HttpOnly; SameSite=Strict; Path=/` (+ `Secure` when `--tls` is active).
+  * Attributes: `HttpOnly; SameSite=Lax; Path=/` (+ `Secure` when `--tls` is active).
   * Scope: Host-only (no `Domain` attribute), which RFC 6265 shares automatically across all ports on the same host IP (enabling seamless Workspace + Proxy auth).
 
 ---

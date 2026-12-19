@@ -431,98 +431,106 @@ export function App() {
         Skip to content
       </a>
       <header class="topbar">
-        <div class="brand-group">
-          <span class="brand">
-            <svg
-              class="brand-mark"
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
+        <div class={`topbar-inner ${activeTab === "pipe" ? "inner-wide" : ""}`}>
+          <div class="brand-group">
+            <span class="brand">
+              <svg
+                class="brand-mark"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M4 12h6" />
+                <path d="M14 12h6" />
+                <circle cx="12" cy="12" r="2.25" />
+                <path d="M7.5 6.5a8 8 0 0 1 9 0" />
+                <path d="M7.5 17.5a8 8 0 0 0 9 0" />
+              </svg>
+              lanpipe
+            </span>
+            <span class="status-pill" aria-live="polite">
+              <span class={`status-dot ${connState}`} />
+              {statusLabel}
+            </span>
+            {countdown && <span class="badge">Expires in {countdown}</span>}
+            {session?.read_only && <span class="badge badge-readonly">Read-Only</span>}
+          </div>
+          <div class="topbar-actions">
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="Toggle color theme"
+              onClick={toggleTheme}
             >
-              <path d="M4 12h6" />
-              <path d="M14 12h6" />
-              <circle cx="12" cy="12" r="2.25" />
-              <path d="M7.5 6.5a8 8 0 0 1 9 0" />
-              <path d="M7.5 17.5a8 8 0 0 0 9 0" />
-            </svg>
-            lanpipe
-          </span>
-          <span class="status-pill" aria-live="polite">
-            <span class={`status-dot ${connState}`} />
-            {statusLabel}
-          </span>
-          {countdown && <span class="badge">Expires in {countdown}</span>}
-          {session?.read_only && <span class="badge badge-readonly">Read-Only</span>}
-        </div>
-        <div class="topbar-actions">
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label="Toggle color theme"
-            onClick={toggleTheme}
-          >
-            {isEffectiveDark ? (
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <circle cx="12" cy="12" r="4" />
-                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-              </svg>
-            ) : (
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-              </svg>
-            )}
-            {isEffectiveDark ? "Light" : "Dark"}
-          </button>
+              {isEffectiveDark ? (
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+              ) : (
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                </svg>
+              )}
+              {isEffectiveDark ? "Light" : "Dark"}
+            </button>
+          </div>
         </div>
       </header>
 
       {session && tabs.length > 0 && (
-        <nav class="tabs" role="tablist" aria-label="Workspace sections">
-          {tabs.map((tab, index) => (
-            <button
-              key={tab.id}
-              id={`tab-${tab.id}`}
-              ref={(el) => {
-                tabRefs.current[tab.id] = el;
-              }}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              aria-controls={`panel-${tab.id}`}
-              tabIndex={activeTab === tab.id ? 0 : -1}
-              class={`tab-btn ${activeTab === tab.id ? "active" : ""}`}
-              onClick={() => setActiveTab(tab.id)}
-              onKeyDown={(e) => handleTabKeyDown(e, index)}
-            >
-              {tab.label}
-            </button>
-          ))}
+        <nav class="tabs">
+          <div
+            class={`tabs-inner ${activeTab === "pipe" ? "inner-wide" : ""}`}
+            role="tablist"
+            aria-label="Workspace sections"
+          >
+            {tabs.map((tab, index) => (
+              <button
+                key={tab.id}
+                id={`tab-${tab.id}`}
+                ref={(el) => {
+                  tabRefs.current[tab.id] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.id}
+                aria-controls={`panel-${tab.id}`}
+                tabIndex={activeTab === tab.id ? 0 : -1}
+                class={`tab-btn ${activeTab === tab.id ? "active" : ""}`}
+                onClick={() => setActiveTab(tab.id)}
+                onKeyDown={(e) => handleTabKeyDown(e, index)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </nav>
       )}
 

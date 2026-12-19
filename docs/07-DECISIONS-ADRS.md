@@ -30,7 +30,7 @@ This document records the irreversible or high-impact architectural decisions fo
 ## ADR-003: Capability-Token QR Handshake -> `HttpOnly` HMAC Cookie
 * **Status:** Accepted
 * **Context:** Shared office/café Wi-Fi is untrusted, yet typing passwords or 6-digit PINs on a phone destroys the spontaneity of LAN transfers.
-* **Decision:** Generate a 256-bit random capability token embedded in the QR URL (`/join?t=...`). On first scan, verify in constant time, issue an HMAC-SHA256 signed `HttpOnly; SameSite=Strict` cookie (`lanpipe_sid`), and immediately `303` redirect to `/`.
+* **Decision:** Generate a 256-bit random capability token embedded in the QR URL (`/join?t=...`). On first scan, verify in constant time, issue an HMAC-SHA256 signed `HttpOnly; SameSite=Lax` cookie (`lanpipe_sid`), and immediately `303` redirect to `/`.
 * **Consequences:**
   * (+) Zero typing for users; cryptographic strength far exceeding PINs.
   * (+) Token is immediately stripped from the URL bar and browser history via `303`.

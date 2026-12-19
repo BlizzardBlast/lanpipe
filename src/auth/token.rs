@@ -220,7 +220,7 @@ mod tests {
         );
         assert_eq!(peer.peer_label, "iPhone Safari");
         assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("SameSite=Lax"));
         assert!(set_cookie.contains("Path=/"));
         assert!(!set_cookie.contains("Secure"));
         assert!(!set_cookie.contains("Domain="));

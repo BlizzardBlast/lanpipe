@@ -41,6 +41,8 @@ pub const EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 pub const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 pub const MAX_ACTIVE_UPLOAD_SESSIONS: usize = 1024;
 pub const MAX_RECEIVED_FILE_RECORDS: usize = 1000;
+const UPLOAD_WRITE_BUFFER_SIZE: usize = 256 * 1024;
+const UPLOAD_FLUSH_IDLE_TIMEOUT: Duration = Duration::from_millis(50);
 const MAX_RENAME_ATTEMPTS: u32 = 10_000;
 
 pub const HEADER_TUS_RESUMABLE: &str = "tus-resumable";
@@ -554,14 +556,66 @@ pub async fn tus_patch(
         .await
         .map_err(|err| map_io_write_error("failed to seek staging file", err))?;
 
+    let mut pending: Vec<u8> = Vec::with_capacity(UPLOAD_WRITE_BUFFER_SIZE);
     let mut data_stream = body.into_data_stream();
     let mut last_progress_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
     let display_name = sanitize_terminal_label(session.target_rel_path.as_str());
 
-    while let Some(chunk_res) = data_stream.next().await {
+    async fn flush_pending(
+        file: &mut tokio::fs::File,
+        pending: &mut Vec<u8>,
+        current_offset: &mut u64,
+        committed_offset: &AtomicU64,
+    ) -> Result<(), AppError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        file.write_all(pending)
+            .await
+            .map_err(|err| map_io_write_error("failed to write upload chunk", err))?;
+        *current_offset = current_offset.saturating_add(pending.len() as u64);
+        pending.clear();
+        committed_offset.store(*current_offset, Ordering::Release);
+        Ok(())
+    }
+
+    loop {
+        let next_item = if pending.is_empty() {
+            data_stream.next().await
+        } else {
+            match tokio::time::timeout(UPLOAD_FLUSH_IDLE_TIMEOUT, data_stream.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    if let Err(err) = flush_pending(
+                        &mut file,
+                        &mut pending,
+                        &mut current_offset,
+                        &session.committed_offset,
+                    )
+                    .await
+                    {
+                        drop(file);
+                        return Err(err);
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let Some(chunk_res) = next_item else {
+            break;
+        };
+
         let chunk = match chunk_res {
             Ok(bytes) => bytes,
             Err(err) => {
+                let _ = flush_pending(
+                    &mut file,
+                    &mut pending,
+                    &mut current_offset,
+                    &session.committed_offset,
+                )
+                .await;
                 let _ = file.flush().await;
                 drop(file);
                 return Err(AppError::BadRequest(format!(
@@ -574,38 +628,89 @@ pub async fn tus_patch(
             continue;
         }
 
-        let Some(next_offset) = current_offset.checked_add(chunk.len() as u64) else {
+        let Some(total_after_chunk) = current_offset
+            .checked_add(pending.len() as u64)
+            .and_then(|off| off.checked_add(chunk.len() as u64))
+        else {
             drop(file);
             return Err(AppError::PayloadTooLarge(
                 "Upload chunk causes offset overflow.".to_owned(),
             ));
         };
-        if next_offset > session.total_length {
+        if total_after_chunk > session.total_length {
             drop(file);
             return Err(AppError::PayloadTooLarge(
                 "Uploaded bytes exceed declared Upload-Length.".to_owned(),
             ));
         }
 
-        if let Err(err) = file.write_all(&chunk).await {
-            drop(file);
-            return Err(map_io_write_error("failed to write upload chunk", err));
+        if pending.len() + chunk.len() <= UPLOAD_WRITE_BUFFER_SIZE {
+            pending.extend_from_slice(&chunk);
+        } else {
+            if let Err(err) = flush_pending(
+                &mut file,
+                &mut pending,
+                &mut current_offset,
+                &session.committed_offset,
+            )
+            .await
+            {
+                drop(file);
+                return Err(err);
+            }
+            if chunk.len() >= UPLOAD_WRITE_BUFFER_SIZE {
+                if let Err(err) = file.write_all(&chunk).await {
+                    drop(file);
+                    return Err(map_io_write_error("failed to write upload chunk", err));
+                }
+                current_offset = current_offset.saturating_add(chunk.len() as u64);
+                session
+                    .committed_offset
+                    .store(current_offset, Ordering::Release);
+            } else {
+                pending.extend_from_slice(&chunk);
+            }
         }
 
-        current_offset = next_offset;
-        session
-            .committed_offset
-            .store(current_offset, Ordering::Release);
         session.touch(uploads.started_at);
         state.lifecycle.touch_activity();
+
+        if pending.len() >= UPLOAD_WRITE_BUFFER_SIZE
+            && let Err(err) = flush_pending(
+                &mut file,
+                &mut pending,
+                &mut current_offset,
+                &session.committed_offset,
+            )
+            .await
+        {
+            drop(file);
+            return Err(err);
+        }
 
         if !state.config.quiet
             && !crate::tui::is_tui_active()
             && last_progress_emit.elapsed() >= PROGRESS_EMIT_INTERVAL
         {
             last_progress_emit = Instant::now();
-            emit_upload_progress_stderr(&display_name, current_offset, session.total_length);
+            emit_upload_progress_stderr(
+                &display_name,
+                current_offset.saturating_add(pending.len() as u64),
+                session.total_length,
+            );
         }
+    }
+
+    if let Err(err) = flush_pending(
+        &mut file,
+        &mut pending,
+        &mut current_offset,
+        &session.committed_offset,
+    )
+    .await
+    {
+        drop(file);
+        return Err(err);
     }
 
     if let Err(err) = file.flush().await {
@@ -733,7 +838,13 @@ async fn finalize_upload_inner(
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
 
+    let received_id = state
+        .resources
+        .register_received_file(final_path.clone(), name.clone(), session.total_length)
+        .ok();
+
     let record = ReceivedFileRecord {
+        id: received_id,
         name,
         rel_path: rel_display.clone(),
         size: session.total_length,
@@ -1183,6 +1294,7 @@ mod tests {
             push_received_file_bounded(
                 &mut records,
                 ReceivedFileRecord {
+                    id: None,
                     name: format!("f{i}.txt"),
                     rel_path: format!("f{i}.txt"),
                     size: i,

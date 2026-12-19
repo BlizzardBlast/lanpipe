@@ -317,11 +317,18 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
         >
           {filtered.entries.length === 0 ? (
             <div class="pipe-empty">
-              {query !== ""
-                ? "No matching log lines."
-                : logState.eof
-                  ? "Stream ended with no output."
-                  : "Waiting for piped stdin output…"}
+              {query !== "" ? (
+                "No matching log lines."
+              ) : logState.eof ? (
+                "Stream ended with no output."
+              ) : (
+                <>
+                  <div>Waiting for piped stdin output…</div>
+                  <div class="pipe-empty-hint">
+                    Pipe any command into lanpipe (e.g. npm run dev 2&gt;&amp;1 | lanpipe) to stream live logs here.
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div

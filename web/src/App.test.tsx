@@ -406,6 +406,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       type: "files_updated",
       payload: {
         received: {
+          id: "d_abc1234567890123",
           name: "photo.jpg",
           rel_path: "photos/2026/photo.jpg",
           size: 2048,
@@ -425,6 +426,12 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       expect(container.textContent).toContain("8.0 KB quota left");
     });
     expect(container.querySelectorAll('[aria-label="Recently received files"] .file-row')).toHaveLength(1);
+    const dlLink = container.querySelector(
+      '[aria-label="Recently received files"] a[download]',
+    ) as HTMLAnchorElement | null;
+    expect(dlLink).not.toBeNull();
+    expect(dlLink?.getAttribute("href")).toBe("/api/files/d_abc1234567890123");
+    expect(dlLink?.textContent).toBe("Download");
   });
 
   it("preserves in-flight tus uploads across tab switches without aborting (CR-P1-001)", async () => {

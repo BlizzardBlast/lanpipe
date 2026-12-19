@@ -239,7 +239,7 @@ export function FilesView({
               />
             )}
             <p class="dropzone-hint">
-              Drag and drop files or folders here — uploads resume automatically across drops.
+              Drag and drop files or folders here — uploads resume automatically if interrupted.
             </p>
             <div class="dropzone-actions">
               <button
@@ -371,7 +371,10 @@ export function FilesView({
           <h2 class="section-title">Recently Received</h2>
           <div class="card-list">
             {received.map((rec) => (
-              <div class="card file-row" key={`${rec.rel_path}-${rec.completed_at}`}>
+              <div
+                class="card file-row"
+                key={rec.id ?? `${rec.rel_path}-${rec.completed_at}`}
+              >
                 <div class="file-info">
                   <span class="file-icon">
                     <FileIcon />
@@ -384,6 +387,18 @@ export function FilesView({
                     </div>
                   </div>
                 </div>
+                {rec.id ? (
+                  <a
+                    class="btn btn-secondary"
+                    href={`/api/files/${encodeURIComponent(rec.id)}`}
+                    download
+                    aria-label={`Download ${rec.name || rec.rel_path}`}
+                  >
+                    Download
+                  </a>
+                ) : (
+                  <span class="state-pill">Saved on host</span>
+                )}
               </div>
             ))}
           </div>

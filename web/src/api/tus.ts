@@ -1,6 +1,7 @@
 export const MIN_CHUNK_SIZE = 1 * 1024 * 1024;
-export const DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024;
-export const MAX_CHUNK_SIZE = 4 * 1024 * 1024;
+export const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
+export const MID_CHUNK_SIZE = 8 * 1024 * 1024;
+export const MAX_CHUNK_SIZE = 16 * 1024 * 1024;
 export const RETRY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
 export type TusUploadState =
@@ -594,10 +595,12 @@ export class TusUploadQueue {
         // Adapt chunk size based on observed link throughput
         if (speed >= 12 * 1024 * 1024) {
           task.chunkSize = MAX_CHUNK_SIZE;
-        } else if (speed < 1.5 * 1024 * 1024) {
-          task.chunkSize = MIN_CHUNK_SIZE;
-        } else {
+        } else if (speed >= 4 * 1024 * 1024) {
+          task.chunkSize = MID_CHUNK_SIZE;
+        } else if (speed >= 1.5 * 1024 * 1024) {
           task.chunkSize = DEFAULT_CHUNK_SIZE;
+        } else {
+          task.chunkSize = MIN_CHUNK_SIZE;
         }
 
         savePersistedUpload(task.storageKey, {

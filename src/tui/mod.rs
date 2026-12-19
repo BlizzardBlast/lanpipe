@@ -389,7 +389,10 @@ fn render_connect_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
             .iter()
             .map(|line| Line::from(line.as_str()))
             .collect();
-        frame.render_widget(Paragraph::new(qr_text), qr_area);
+        frame.render_widget(
+            Paragraph::new(qr_text).style(Style::default().fg(Color::White).bg(Color::Black)),
+            qr_area,
+        );
     } else if qr_area.height > 0 {
         let fallback = Paragraph::new(Span::styled(
             "Expand terminal to display QR (or use Join URL above)",

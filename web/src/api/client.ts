@@ -48,6 +48,7 @@ export interface SharedResource {
 }
 
 export interface ReceivedFileRecord {
+  id?: string;
   name: string;
   rel_path: string;
   size: number;

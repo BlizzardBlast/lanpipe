@@ -209,7 +209,7 @@ async fn join_handshake_sets_hmac_cookie_and_serves_session_manifest() {
         .expect("utf8 cookie");
     assert!(set_cookie.starts_with("lanpipe_sid="));
     assert!(set_cookie.contains("HttpOnly"));
-    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("SameSite=Lax"));
     assert!(set_cookie.contains("Path=/"));
     assert!(!set_cookie.contains("Domain="));
     assert!(!set_cookie.contains("Secure"));
