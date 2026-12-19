@@ -41,18 +41,14 @@ pub async fn serve_spa_asset(
 
 #[cfg(feature = "dev-no-web")]
 fn serve_dev_no_web_placeholder(peer: &crate::auth::PeerInfo) -> Response {
-    use crate::error::escape_html;
+    use crate::error::{escape_html, render_branded_html_page};
 
-    let html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>lanpipe (dev-no-web)</title></head>\
-         <body style=\"font-family:system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem\">\
-         <h1>lanpipe</h1><p>Connected as {} ({}).</p>\
-         <p>Built with <code>--features dev-no-web</code>.</p></body></html>",
+    let body_html = format!(
+        "<p>Connected as {} ({}).</p><p>Built with <code>--features dev-no-web</code>.</p>",
         escape_html(&peer.peer_label),
         escape_html(&peer.peer_id)
     );
+    let html = render_branded_html_page("lanpipe (dev-no-web)", "lanpipe", &body_html);
     let mut response = (StatusCode::OK, html).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,

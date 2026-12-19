@@ -5,6 +5,11 @@ import type {
   TusUploadSnapshot,
   TusUploadState,
 } from "../api/tus";
+import {
+  collectSynchronouslyFromDrop,
+  supportsDirectoryPicker,
+  walkEntry,
+} from "../utils/dropEntries";
 import { formatBytes, formatRelativeTime } from "../utils/format";
 
 interface FilesViewProps {
@@ -26,16 +31,6 @@ interface FilesViewProps {
   onClearFinished: () => void;
 }
 
-interface WebkitFileEntry {
-  isFile: boolean;
-  isDirectory: boolean;
-  name: string;
-  file?: (cb: (file: File) => void, err?: (e: unknown) => void) => void;
-  createReader?: () => {
-    readEntries: (cb: (entries: WebkitFileEntry[]) => void, err?: (e: unknown) => void) => void;
-  };
-}
-
 function FileIcon() {
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -51,71 +46,6 @@ function FolderIcon() {
       <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
     </svg>
   );
-}
-
-function supportsDirectoryPicker(): boolean {
-  if (typeof document === "undefined" || typeof navigator === "undefined") {
-    return false;
-  }
-  const input = document.createElement("input");
-  const hasAttr = "webkitdirectory" in input;
-  const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
-  return hasAttr && !isIos;
-}
-
-async function readAllDirectoryEntries(
-  reader: NonNullable<WebkitFileEntry["createReader"]> extends () => infer R ? R : never,
-): Promise<WebkitFileEntry[]> {
-  const all: WebkitFileEntry[] = [];
-  while (true) {
-    const batch = await new Promise<WebkitFileEntry[]>((resolve, reject) => {
-      reader.readEntries(resolve, reject);
-    });
-    if (batch.length === 0) break;
-    all.push(...batch);
-  }
-  return all;
-}
-
-async function walkEntry(entry: WebkitFileEntry, prefix: string): Promise<TusUploadItem[]> {
-  const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-  if (entry.isFile && entry.file) {
-    const file = await new Promise<File>((resolve, reject) => {
-      entry.file!(resolve, reject);
-    });
-    return [{ file, relativePath: rel }];
-  }
-  if (entry.isDirectory && entry.createReader) {
-    const children = await readAllDirectoryEntries(entry.createReader());
-    const collected: TusUploadItem[] = [];
-    for (const child of children) {
-      collected.push(...(await walkEntry(child, rel)));
-    }
-    return collected;
-  }
-  return [];
-}
-
-function collectSynchronouslyFromDrop(dt: DataTransfer): {
-  entries: WebkitFileEntry[];
-  fallbackFiles: File[];
-} {
-  const entries: WebkitFileEntry[] = [];
-  if (dt.items) {
-    for (let i = 0; i < dt.items.length; i += 1) {
-      const item = dt.items[i] as DataTransferItem & {
-        webkitGetAsEntry?: () => WebkitFileEntry | null;
-      };
-      const entry = item.webkitGetAsEntry?.();
-      if (entry) {
-        entries.push(entry);
-      }
-    }
-  }
-  return {
-    entries,
-    fallbackFiles: Array.from(dt.files ?? []),
-  };
 }
 
 function stateLabel(state: TusUploadState): string {
@@ -214,13 +144,13 @@ export function FilesView({
   return (
     <div>
       {error && (
-        <div class="banner error" role="alert" style="margin-bottom: 1rem; border-radius: 8px;">
+        <div class="banner error banner-inline banner-inline-lg" role="alert">
           {error}
         </div>
       )}
 
       {canSend && (
-        <section aria-label="Shared files" style="margin-bottom: 1.5rem;">
+        <section aria-label="Shared files" class="view-section">
           <h2 class="section-title">Shared Files</h2>
           {loading ? (
             <div class="empty-state">Loading shared files…</div>
@@ -243,7 +173,12 @@ export function FilesView({
                         <div class="file-sub">{subtitle}</div>
                       </div>
                     </div>
-                    <a class="btn btn-primary" href={href} download>
+                    <a
+                      class="btn btn-primary"
+                      href={href}
+                      download
+                      aria-label={isDir ? `Download ${item.name} as zip` : `Download ${item.name}`}
+                    >
                       {isDir ? "Download .zip" : "Download"}
                     </a>
                   </div>
@@ -255,7 +190,7 @@ export function FilesView({
       )}
 
       {canDrop && !readOnly && (
-        <section aria-label="Drop uploads" style="margin-bottom: 1.5rem;">
+        <section aria-label="Drop uploads" class="view-section">
           <div class="section-header-row">
             <h2 class="section-title">Drop Zone</h2>
             <span class="file-sub">
@@ -269,7 +204,11 @@ export function FilesView({
               e.preventDefault();
               if (!sessionClosed) setDragOver(true);
             }}
-            onDragLeave={() => setDragOver(false)}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragOver(false);
+              }
+            }}
             onDrop={(e) => void handleDrop(e)}
           >
             <input
@@ -325,9 +264,9 @@ export function FilesView({
           </div>
 
           {uploads.length > 0 && (
-            <div style="margin-top: 1rem;">
+            <div class="upload-queue">
               <div class="section-header-row">
-                <h3 class="section-title" style="margin: 0;">
+                <h3 class="section-title">
                   Upload Queue
                 </h3>
                 {hasFinished && (
@@ -341,7 +280,7 @@ export function FilesView({
                 )}
               </div>
 
-              <div class="card-list" style="margin-top: 0.6rem;">
+              <div class="card-list upload-queue-list">
                 {uploads.map((u) => {
                   const pct =
                     u.totalBytes > 0
@@ -373,7 +312,14 @@ export function FilesView({
                         </span>
                       </div>
 
-                      <div class="progress-track" aria-hidden="true">
+                      <div
+                        class="progress-track"
+                        role="progressbar"
+                        aria-label={`Upload progress for ${u.relativePath}`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={pct}
+                      >
                         <div class="progress-fill" style={`width: ${pct}%`} />
                       </div>
 

@@ -11,8 +11,10 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unitIdx]}`;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 export function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).length;
+  return UTF8_ENCODER.encode(text).length;
 }
 
 export function formatCountdown(expiresAtIso: string, nowMs = Date.now()): string | null {

@@ -169,6 +169,11 @@ impl AuthService {
         self.inner.peers.len()
     }
 
+    #[must_use]
+    pub fn list_peers(&self) -> Vec<PeerInfo> {
+        self.inner.peers.list_peers()
+    }
+
     fn sign_cookie_value(&self, peer_id: &str, issued_unix: i64) -> String {
         let issued_str = issued_unix.to_string();
         let mac_bytes = self.compute_mac(peer_id, &issued_str);

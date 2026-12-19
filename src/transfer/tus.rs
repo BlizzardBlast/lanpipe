@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, SeekFrom, Write};
+use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,6 +26,7 @@ use crate::auth::AuthenticatedPeer;
 use crate::cli::ConflictPolicy;
 use crate::error::AppError;
 use crate::lifecycle::{LifecycleCoordinator, ShutdownReason};
+use crate::net::tty::{sanitize_terminal_label, write_stderr_line};
 use crate::state::{AppState, ServerEvent};
 use crate::transfer::path_guard::{
     MAX_SEGMENT_BYTES, STAGING_DIR_NAME, SanitizedRelPath, ensure_safe_parent_dirs,
@@ -56,6 +57,14 @@ const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
+
+/// Read-only snapshot of an in-flight `tus` upload for host telemetry (`--tui`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveUploadSnapshot {
+    pub name: String,
+    pub committed_bytes: u64,
+    pub total_bytes: u64,
+}
 
 /// Manages active resumable `tus` upload sessions, quota reservations, and `.lanpipe-staging/`.
 pub struct UploadManager {
@@ -156,6 +165,24 @@ impl UploadManager {
     #[must_use]
     pub fn staging_dir(&self) -> &Path {
         &self.staging_dir
+    }
+
+    #[must_use]
+    pub fn active_upload_snapshots(&self) -> Vec<ActiveUploadSnapshot> {
+        let mut items: Vec<ActiveUploadSnapshot> = self
+            .sessions
+            .iter()
+            .map(|entry| {
+                let session = entry.value();
+                ActiveUploadSnapshot {
+                    name: session.target_rel_path.as_str().to_owned(),
+                    committed_bytes: session.committed_offset.load(Ordering::Acquire),
+                    total_bytes: session.total_length,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        items
     }
 
     #[must_use]
@@ -572,7 +599,10 @@ pub async fn tus_patch(
         session.touch(uploads.started_at);
         state.lifecycle.touch_activity();
 
-        if !state.config.quiet && last_progress_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+        if !state.config.quiet
+            && !crate::tui::is_tui_active()
+            && last_progress_emit.elapsed() >= PROGRESS_EMIT_INTERVAL
+        {
             last_progress_emit = Instant::now();
             emit_upload_progress_stderr(&display_name, current_offset, session.total_length);
         }
@@ -719,7 +749,7 @@ async fn finalize_upload_inner(
         .events
         .send(ServerEvent::FilesUpdated { received: record });
 
-    if !state.config.quiet {
+    if !state.config.quiet && !crate::tui::is_tui_active() {
         let safe_rel = sanitize_terminal_label(&rel_display);
         let safe_peer = sanitize_terminal_label(peer_label);
         emit_upload_complete_stderr(&safe_rel, session.total_length, &safe_peer);
@@ -1061,34 +1091,20 @@ fn is_disk_full_error(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(28 | 112))
 }
 
-#[must_use]
-pub fn sanitize_terminal_label(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| if ch.is_control() { '?' } else { ch })
-        .collect()
-}
-
 fn emit_upload_progress_stderr(name: &str, committed: u64, total: u64) {
     let pct = committed
         .saturating_mul(100)
         .checked_div(total)
         .unwrap_or(100);
-    let stderr = io::stderr();
-    let mut handle = stderr.lock();
-    let _ = writeln!(
-        handle,
+    write_stderr_line(&format!(
         "Uploading {name}: {pct}% ({committed}/{total} bytes)"
-    );
+    ));
 }
 
 fn emit_upload_complete_stderr(rel_path: &str, total: u64, peer_label: &str) {
-    let stderr = io::stderr();
-    let mut handle = stderr.lock();
-    let _ = writeln!(
-        handle,
+    write_stderr_line(&format!(
         "Received {rel_path} ({total} bytes) from {peer_label}"
-    );
-    let _ = handle.flush();
+    ));
 }
 
 #[cfg(test)]
