@@ -688,16 +688,54 @@ fn cli_binary_writes_zero_bytes_to_stdout_and_enforces_exit_codes() {
     assert!(stderr_qr.contains("Join URL:"));
     assert!(stderr_qr.contains('▀') || stderr_qr.contains('▄') || stderr_qr.contains('█'));
 
-    // --tls fails fast in M0 rather than serving cleartext HTTP under an https:// URL
+    // --tls starts HTTPS server with https:// join URL and zero stdout bytes
     let tls_out = Command::new(bin)
-        .args(["--bind", "127.0.0.1", "--port", "0", "--tls", "--pad"])
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--ttl",
+            "250ms",
+            "--tls",
+            "--pad",
+            "--quiet",
+        ])
         .stdin(Stdio::null())
         .output()
-        .expect("run lanpipe --tls in m0");
-    assert_eq!(tls_out.status.code(), Some(1));
+        .expect("run lanpipe --tls");
+    assert_eq!(tls_out.status.code(), Some(0));
     assert!(tls_out.stdout.is_empty());
     let tls_stderr = String::from_utf8(tls_out.stderr).expect("utf8 stderr");
-    assert!(tls_stderr.contains("Milestone M4"));
+    let tls_lines: Vec<&str> = tls_stderr.lines().collect();
+    assert_eq!(
+        tls_lines.len(),
+        1,
+        "quiet tls mode must emit exactly 1 line: {tls_stderr}"
+    );
+    assert!(tls_lines[0].starts_with("https://127.0.0.1:"));
+    assert!(tls_lines[0].contains("/join?t="));
+
+    // Missing --tls-cert / --tls-key PEM files must fail fast with exit code 1 and zero stdout
+    let bad_tls_out = Command::new(bin)
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--tls-cert",
+            "nonexistent-cert.pem",
+            "--tls-key",
+            "nonexistent-key.pem",
+            "--pad",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run lanpipe with missing tls files");
+    assert_eq!(bad_tls_out.status.code(), Some(1));
+    assert!(bad_tls_out.stdout.is_empty());
+    let bad_tls_stderr = String::from_utf8(bad_tls_out.stderr).expect("utf8 stderr");
+    assert!(!bad_tls_stderr.trim().is_empty());
 
     // Invalid CLI flag combinations must exit with code 2 and zero stdout
     for bad_args in [

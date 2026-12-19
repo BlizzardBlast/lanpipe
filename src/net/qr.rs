@@ -30,6 +30,7 @@ pub struct StartupBannerInfo<'a> {
     pub active_iface_name: Option<&'a str>,
     pub port: u16,
     pub join_url: &'a str,
+    pub mdns_host: Option<&'a str>,
     pub candidate_count: usize,
 }
 
@@ -56,8 +57,15 @@ impl<'a> StartupBannerInfo<'a> {
             active_iface_name,
             port,
             join_url,
+            mdns_host: None,
             candidate_count,
         }
+    }
+
+    #[must_use]
+    pub fn with_mdns_host(mut self, mdns_host: Option<&'a str>) -> Self {
+        self.mdns_host = mdns_host;
+        self
     }
 }
 
@@ -115,6 +123,10 @@ pub fn write_startup_banner<W: Write>(
     }
 
     writeln!(writer, "Join URL:  {}", info.join_url)?;
+    if let Some(mdns_host) = info.mdns_host {
+        let scheme = if info.tls { "https" } else { "http" };
+        writeln!(writer, "mDNS Host: {scheme}://{mdns_host}:{}", info.port)?;
+    }
 
     if !info.no_qr {
         match render_qr_string(info.join_url) {

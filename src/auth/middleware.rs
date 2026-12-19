@@ -6,7 +6,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::auth::{AuthService, OriginPolicy, PeerInfo};
-use crate::error::AppError;
+use crate::error::{AppError, unauthorized_html_response};
 use crate::lifecycle::LifecycleCoordinator;
 use crate::state::AppState;
 
@@ -76,6 +76,40 @@ pub async fn require_auth_middleware(
 ) -> Response {
     let Some(peer) = ctx.auth.verify_cookie_headers(request.headers()) else {
         return AppError::Unauthorized("Valid session cookie required.".to_owned()).into_response();
+    };
+
+    ctx.lifecycle.touch_activity();
+    request.extensions_mut().insert(AuthenticatedPeer(peer));
+    next.run(request).await
+}
+
+/// Enforces `lanpipe_sid` cookie auth on reverse-proxy listeners (`SEC-5`), returning static
+/// HTML when `Accept` includes `text/html` and JSON `UNAUTHORIZED` otherwise.
+pub async fn require_proxy_auth_middleware(
+    State(ctx): State<AuthMiddlewareState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(peer) = ctx.auth.verify_cookie_headers(request.headers()) else {
+        let wants_html = request
+            .headers()
+            .get_all(header::ACCEPT)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| {
+                v.split(',')
+                    .map(|part| part.split(';').next().unwrap_or("").trim())
+                    .any(|mime| mime.eq_ignore_ascii_case("text/html"))
+            });
+        let mut response = if wants_html {
+            unauthorized_html_response(
+                "Scan the QR code shown in the host terminal to join this session.",
+            )
+        } else {
+            AppError::Unauthorized("Valid session cookie required.".to_owned()).into_response()
+        };
+        apply_security_headers(response.headers_mut());
+        return response;
     };
 
     ctx.lifecycle.touch_activity();

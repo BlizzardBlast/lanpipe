@@ -26,6 +26,7 @@ export type ServerWsMessage =
   | { type: "scratchpad_added"; payload: { item: ScratchItem } }
   | { type: "scratchpad_deleted"; payload: { id: string } }
   | { type: "files_updated"; payload: { received: ReceivedFileRecord } }
+  | { type: "proxy_health"; payload: { name: string; lan_port: number; online: boolean } }
   | {
       type: "session_closing";
       payload: { reason: string; grace_ms: number };

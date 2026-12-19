@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod routes;
+pub mod tls;
 pub mod ws;
 
 use std::any::Any;
@@ -15,6 +16,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, head, options, post};
 use axum_server::Handle;
+use axum_server::tls_rustls::RustlsConfig;
 use tokio::task::JoinHandle;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -134,6 +136,15 @@ pub fn spawn_workspace_server(
     router: Router,
     state: Arc<AppState>,
 ) -> io::Result<(SocketAddr, JoinHandle<io::Result<()>>)> {
+    spawn_workspace_server_with_tls(listener, router, state, None)
+}
+
+pub fn spawn_workspace_server_with_tls(
+    listener: TcpListener,
+    router: Router,
+    state: Arc<AppState>,
+    tls: Option<RustlsConfig>,
+) -> io::Result<(SocketAddr, JoinHandle<io::Result<()>>)> {
     let local_addr = listener.local_addr()?;
     state.register_bound_port(local_addr.port());
 
@@ -144,14 +155,28 @@ pub fn spawn_workspace_server(
     let handle: Handle<SocketAddr> = Handle::new();
     state.lifecycle.register_server_handle(handle.clone());
 
-    let mut server = axum_server::from_tcp(listener)?
-        .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
-        .handle(handle);
-    server
-        .http_builder()
-        .http1()
-        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
-    let task = tokio::spawn(async move { server.serve(router.into_make_service()).await });
+    let task = match tls {
+        Some(tls_config) => {
+            let mut server = axum_server::from_tcp_rustls(listener, tls_config)?
+                .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
+                .handle(handle);
+            server
+                .http_builder()
+                .http1()
+                .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+            tokio::spawn(async move { server.serve(router.into_make_service()).await })
+        }
+        None => {
+            let mut server = axum_server::from_tcp(listener)?
+                .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
+                .handle(handle);
+            server
+                .http_builder()
+                .http1()
+                .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+            tokio::spawn(async move { server.serve(router.into_make_service()).await })
+        }
+    };
 
     Ok((local_addr, task))
 }
