@@ -2,6 +2,7 @@ import { render } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, appendBoundedScratchItem, enabledTabs } from "./App";
 import type { SessionManifest } from "./api/client";
+import { buildProxyUrl } from "./views/ProxyView";
 
 function mockManifest(overrides: Partial<SessionManifest> = {}): SessionManifest {
   return {
@@ -844,5 +845,171 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       expect(container.textContent).toContain("Ephemeral Scratchpad");
     });
     expect(revokeObjectUrlMock).toHaveBeenCalledWith("blob:lanpipe-log");
+  });
+});
+
+describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
+  afterEach(() => {
+    FakeWebSocket.instances = [];
+    document.body.innerHTML = "";
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("formats proxy URLs across IPv4, hostnames, and IPv6 addresses", () => {
+    expect(
+      buildProxyUrl(49155, { protocol: "http:", hostname: "192.168.1.42" }),
+    ).toBe("http://192.168.1.42:49155/");
+    expect(
+      buildProxyUrl(49156, { protocol: "https:", hostname: "lanpipe-a4f2.local" }),
+    ).toBe("https://lanpipe-a4f2.local:49156/");
+    expect(
+      buildProxyUrl(49157, { protocol: "http:", hostname: "::1" }),
+    ).toBe("http://[::1]:49157/");
+    expect(
+      buildProxyUrl(49158, { protocol: "https:", hostname: "[fd00::1]" }),
+    ).toBe("https://[fd00::1]:49158/");
+  });
+
+  it("renders proxy cards, updates badges live via proxy_health WS events, and supports Open/Copy/fallback", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    Object.defineProperty(window, "isSecureContext", {
+      value: true,
+      configurable: true,
+    });
+
+    const manifest = mockManifest({
+      primary_tab: "proxy",
+      capabilities: {
+        send: false,
+        drop: false,
+        pipe_out: false,
+        recv: false,
+        scratchpad: true,
+        proxy: true,
+      },
+      proxies: [
+        { name: "vite", upstream_port: 5173, lan_port: 49201, online: true },
+        { name: "api", upstream_port: 8080, lan_port: 49202, online: false },
+      ],
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => manifest,
+      }),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Localhost Previews");
+      expect(container.textContent).toContain("vite");
+      expect(container.textContent).toContain("localhost:5173");
+      expect(container.textContent).toContain("api");
+      expect(container.textContent).toContain("localhost:8080");
+    });
+
+    const activeTab = container.querySelector('[role="tab"][aria-selected="true"]');
+    expect(activeTab?.textContent).toBe("Previews");
+
+    const ws = FakeWebSocket.instances[0];
+    ws.onopen?.();
+
+    const cards = Array.from(container.querySelectorAll(".proxy-card"));
+    expect(cards.length).toBe(2);
+    expect(cards[0].querySelector(".proxy-badge")?.textContent).toBe("vite: Online");
+    expect(cards[1].querySelector(".proxy-badge")?.textContent).toBe("api: Offline");
+
+    const previewLink = cards[0].querySelector("a.btn-primary") as HTMLAnchorElement;
+    expect(previewLink).not.toBeNull();
+    expect(previewLink.getAttribute("href")).toBe(
+      buildProxyUrl(49201, window.location),
+    );
+    expect(previewLink.getAttribute("target")).toBe("_blank");
+    expect(previewLink.getAttribute("rel")).toBe("noopener noreferrer");
+
+    // Live proxy_health WS messages toggle badges without touching sibling cards
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "proxy_health",
+        payload: { name: "vite", lan_port: 49201, online: false },
+      }),
+    });
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "proxy_health",
+        payload: { name: "api", lan_port: 49202, online: true },
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(cards[0].querySelector(".proxy-badge")?.textContent).toBe("vite: Offline");
+      expect(cards[1].querySelector(".proxy-badge")?.textContent).toBe("api: Online");
+    });
+
+    // Copy URL copies preview link and shows temporary Copied feedback
+    const copyBtn = Array.from(cards[0].querySelectorAll("button")).find(
+      (b) => b.textContent === "Copy URL",
+    ) as HTMLButtonElement;
+    copyBtn.click();
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(buildProxyUrl(49201, window.location));
+      expect(copyBtn.textContent).toBe("Copied ✓");
+    });
+
+    // When clipboard fails (e.g. plain HTTP non-secure context), opens manual Tap Copy dialog dismissible via Escape
+    Object.defineProperty(window, "isSecureContext", {
+      value: false,
+      configurable: true,
+    });
+    const execMock = vi.fn(() => false);
+    Object.defineProperty(document, "execCommand", {
+      value: execMock,
+      configurable: true,
+    });
+
+    const apiCopyBtn = Array.from(cards[1].querySelectorAll("button")).find(
+      (b) => b.textContent === "Copy URL",
+    ) as HTMLButtonElement;
+    apiCopyBtn.click();
+    await vi.waitFor(() => {
+      const dialog = container.querySelector('[role="dialog"][aria-label="Manual copy fallback"]');
+      expect(dialog).not.toBeNull();
+      const ta = dialog?.querySelector("textarea") as HTMLTextAreaElement;
+      expect(ta.value).toBe(buildProxyUrl(49202, window.location));
+    });
+
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[role="dialog"][aria-label="Manual copy fallback"]'),
+      ).toBeNull();
+    });
+
+    // Session closing disables Open Preview buttons
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "session_closing",
+        payload: { reason: "ttl_expired", grace_ms: 2000 },
+      }),
+    });
+
+    await vi.waitFor(() => {
+      const disabledBtns = Array.from(
+        container.querySelectorAll(".proxy-actions button.btn-primary"),
+      ) as HTMLButtonElement[];
+      expect(disabledBtns.length).toBe(2);
+      expect(disabledBtns.every((b) => b.disabled)).toBe(true);
+    });
   });
 });

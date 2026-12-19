@@ -21,6 +21,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
+axum-reverse-proxy = { version = "3", default-features = false }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["catch-panic", "trace", "set-header"] }
 futures-util = { version = "0.3", features = ["io"] }
@@ -36,6 +37,7 @@ qr2term = "0.3"
 
 # Networking & Discovery
 if-addrs = "0.16"
+mdns-sd = "0.23"
 
 # Security, Auth & TLS
 rand = "0.9"
@@ -44,6 +46,7 @@ hmac = "0.12"
 sha2 = "0.10"
 subtle = "2.6"
 zeroize = "1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 # Serialization & state
@@ -67,7 +70,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "rustls-tls", "stream"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tempfile = "3"
 async-zip-test = { package = "zip", version = "2", default-features = false, features = ["deflate"] }
 

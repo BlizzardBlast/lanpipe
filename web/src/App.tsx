@@ -26,6 +26,7 @@ import {
 } from "./utils/pipeLog";
 import { FilesView } from "./views/FilesView";
 import { PipeView } from "./views/PipeView";
+import { ProxyView } from "./views/ProxyView";
 import { RecvView } from "./views/RecvView";
 import { ScratchpadView } from "./views/ScratchpadView";
 
@@ -217,6 +218,21 @@ export function App() {
                   };
                 });
                 refreshSession();
+                break;
+              }
+              case "proxy_health": {
+                const update = msg.payload;
+                setSession((prev) => {
+                  if (!prev) return prev;
+                  return {
+                    ...prev,
+                    proxies: prev.proxies.map((proxy) =>
+                      proxy.lan_port === update.lan_port && proxy.name === update.name
+                        ? { ...proxy, online: update.online }
+                        : proxy,
+                    ),
+                  };
+                });
                 break;
               }
               case "error":
@@ -444,7 +460,7 @@ export function App() {
         ) : activeTab === "pipe" ? (
           <PipeView logState={pipeLog} sessionClosed={connState === "closed"} />
         ) : (
-          <div class="empty-state">Localhost Previews arrive in Milestone M4.</div>
+          <ProxyView proxies={session.proxies} sessionClosed={connState === "closed"} />
         )}
       </main>
     </div>

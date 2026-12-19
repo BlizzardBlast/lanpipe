@@ -1,0 +1,185 @@
+use std::collections::HashSet;
+use std::io;
+use std::net::IpAddr;
+
+use axum_server::tls_rustls::RustlsConfig;
+use rcgen::{CertificateParams, DnType, KeyPair};
+use time::{Duration, OffsetDateTime};
+
+use crate::cli::SessionConfig;
+
+pub const EPHEMERAL_CERT_VALIDITY: Duration = Duration::hours(24);
+pub const EPHEMERAL_CERT_CLOCK_SKEW: Duration = Duration::minutes(5);
+
+#[derive(Debug, Clone)]
+pub struct GeneratedCertPem {
+    pub cert_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+    pub sans: Vec<String>,
+    pub not_before: OffsetDateTime,
+    pub not_after: OffsetDateTime,
+}
+
+/// Generates an ephemeral self-signed X.509 certificate covering all candidate LAN IPs,
+/// loopback addresses, `localhost`, and any active `.local` mDNS hostname (`SEC-6`).
+pub fn generate_ephemeral_self_signed_pem(
+    candidate_ips: &[IpAddr],
+    mdns_host: Option<&str>,
+) -> io::Result<GeneratedCertPem> {
+    let mut seen = HashSet::new();
+    let mut sans = Vec::new();
+    let mut push_san = |san: String| {
+        let trimmed = san.trim_end_matches('.').to_owned();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            sans.push(trimmed);
+        }
+    };
+
+    for ip in candidate_ips {
+        if !ip.is_unspecified() {
+            push_san(ip.to_string());
+        }
+    }
+    push_san("127.0.0.1".to_owned());
+    push_san("::1".to_owned());
+    push_san("localhost".to_owned());
+    if let Some(host) = mdns_host {
+        push_san(host.to_owned());
+    }
+
+    let mut params = CertificateParams::new(sans.clone())
+        .map_err(|err| io::Error::other(format!("failed to build TLS SAN parameters: {err}")))?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "lanpipe ephemeral local");
+
+    let now = OffsetDateTime::now_utc();
+    let not_before = now - EPHEMERAL_CERT_CLOCK_SKEW;
+    let not_after = now + EPHEMERAL_CERT_VALIDITY;
+    params.not_before = not_before;
+    params.not_after = not_after;
+
+    let key_pair = KeyPair::generate()
+        .map_err(|err| io::Error::other(format!("failed to generate TLS keypair: {err}")))?;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|err| io::Error::other(format!("failed to sign ephemeral TLS cert: {err}")))?;
+
+    Ok(GeneratedCertPem {
+        cert_pem: cert.pem().into_bytes(),
+        key_pem: key_pair.serialize_pem().into_bytes(),
+        sans,
+        not_before,
+        not_after,
+    })
+}
+
+/// Builds the shared `RustlsConfig` for both the Workspace and Proxy servers when `--tls`
+/// or `--tls-cert` / `--tls-key` is configured (`SEC-6`).
+pub async fn build_tls_config(
+    config: &SessionConfig,
+    candidate_ips: &[IpAddr],
+    mdns_host: Option<&str>,
+) -> io::Result<Option<RustlsConfig>> {
+    if !config.tls {
+        return Ok(None);
+    }
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    if let (Some(cert_path), Some(key_path)) = (&config.tls_cert, &config.tls_key) {
+        let rustls_config = RustlsConfig::from_pem_file(cert_path, key_path)
+            .await
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to load TLS cert/key ({}, {}): {err}",
+                        cert_path.display(),
+                        key_path.display()
+                    ),
+                )
+            })?;
+        return Ok(Some(rustls_config));
+    }
+
+    let generated = generate_ephemeral_self_signed_pem(candidate_ips, mdns_host)?;
+    let rustls_config = RustlsConfig::from_pem(generated.cert_pem, generated.key_pem)
+        .await
+        .map_err(|err| io::Error::other(format!("failed to load generated TLS config: {err}")))?;
+    Ok(Some(rustls_config))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::Cli;
+
+    #[tokio::test]
+    async fn returns_none_when_tls_disabled() {
+        let cli = Cli::try_parse_from(["lanpipe"]).unwrap();
+        let cfg = cli.resolve_config(true).unwrap();
+        assert!(build_tls_config(&cfg, &[], None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn generates_ephemeral_cert_with_lan_ip_localhost_and_mdns_sans() {
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        let generated =
+            generate_ephemeral_self_signed_pem(&[lan_ip], Some("lanpipe-a4f2.local.")).unwrap();
+        assert!(generated.sans.contains(&"192.168.1.42".to_owned()));
+        assert!(generated.sans.contains(&"127.0.0.1".to_owned()));
+        assert!(generated.sans.contains(&"localhost".to_owned()));
+        assert!(generated.sans.contains(&"lanpipe-a4f2.local".to_owned()));
+        assert_eq!(EPHEMERAL_CERT_VALIDITY, Duration::hours(24));
+        assert_eq!(
+            generated.not_after - generated.not_before,
+            EPHEMERAL_CERT_VALIDITY + EPHEMERAL_CERT_CLOCK_SKEW
+        );
+
+        let cli = Cli::try_parse_from(["lanpipe", "--tls"]).unwrap();
+        let cfg = cli.resolve_config(true).unwrap();
+        let loaded = build_tls_config(&cfg, &[lan_ip], Some("lanpipe-a4f2.local"))
+            .await
+            .unwrap();
+        assert!(loaded.is_some());
+    }
+
+    #[tokio::test]
+    async fn loads_custom_pem_files_and_rejects_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let generated = generate_ephemeral_self_signed_pem(&[], None).unwrap();
+        std::fs::write(&cert_path, &generated.cert_pem).unwrap();
+        std::fs::write(&key_path, &generated.key_pem).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "lanpipe",
+            "--tls-cert",
+            cert_path.to_str().unwrap(),
+            "--tls-key",
+            key_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let cfg = cli.resolve_config(true).unwrap();
+        assert!(build_tls_config(&cfg, &[], None).await.unwrap().is_some());
+
+        let missing_cert = dir.path().join("missing-cert.pem");
+        let cli_bad = Cli::try_parse_from([
+            "lanpipe",
+            "--tls-cert",
+            missing_cert.to_str().unwrap(),
+            "--tls-key",
+            key_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let cfg_bad = cli_bad.resolve_config(true).unwrap();
+        let err = build_tls_config(&cfg_bad, &[], None).await.unwrap_err();
+        assert!(err.to_string().contains("failed to load TLS cert/key"));
+    }
+}
