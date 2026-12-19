@@ -16,6 +16,7 @@ use lanpipe::net::diag::{check_wsl2_warning_stderr, spawn_no_connection_watchdog
 use lanpipe::net::interfaces::format_host_ip;
 use lanpipe::net::mdns::MdnsAnnouncer;
 use lanpipe::net::qr::{StartupBannerInfo, build_join_url, print_startup_banner_stderr};
+use lanpipe::net::tty::{can_read_interactive_keys, spawn_plain_nic_switcher};
 use lanpipe::proxy::{
     PROXY_HEALTH_POLL_INTERVAL, spawn_proxy_health_poller, spawn_proxy_listeners,
 };
@@ -24,6 +25,7 @@ use lanpipe::server::{
     await_server_and_cleanup, bind_tcp_listener, build_router, spawn_workspace_server_with_tls,
 };
 use lanpipe::state::AppState;
+use lanpipe::tui::spawn_tui_dashboard;
 
 fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -46,7 +48,8 @@ fn main() -> ExitCode {
         }
     };
 
-    init_tracing(config.verbose);
+    let tui_active = config.tui && can_read_interactive_keys();
+    init_tracing(config.verbose, tui_active);
 
     // Perform synchronous OS interface discovery and TCP bind before entering Tokio worker threads.
     let state = match AppState::new(config) {
@@ -81,7 +84,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(run_session(state, listener, local_addr)) {
+    match runtime.block_on(run_session(state, listener, local_addr, tui_active)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprint_error(format_args!("{err:#}"));
@@ -104,7 +107,11 @@ fn write_stderr_raw(msg: impl fmt::Display) {
     let _ = handle.flush();
 }
 
-fn init_tracing(verbose: bool) {
+fn init_tracing(verbose: bool, suppress_stderr: bool) {
+    if suppress_stderr {
+        return;
+    }
+
     let default_filter = if verbose {
         "lanpipe=debug,tower_http=debug"
     } else {
@@ -146,6 +153,7 @@ async fn run_session(
     state: Arc<AppState>,
     listener: TcpListener,
     local_addr: SocketAddr,
+    tui_active: bool,
 ) -> anyhow::Result<()> {
     let active_ip = state.network.active_ip();
     let active_iface_name = state.network.active_candidate().map(|c| c.name.as_str());
@@ -215,46 +223,68 @@ async fn run_session(
         state.auth.join_token(),
     );
 
-    let banner = StartupBannerInfo::from_session(
-        &state.config,
-        active_ip,
-        active_iface_name,
-        local_addr.port(),
-        &join_url,
-        state.network.candidates().len(),
-    )
-    .with_mdns_host(mdns_host_owned.as_deref());
-    print_startup_banner_stderr(&banner).context("failed to write startup banner to stderr")?;
-
-    if !state.config.quiet {
-        let scheme = if state.config.tls { "https" } else { "http" };
-        let host = format_host_ip(active_ip);
-        let summaries: Vec<(String, u16, String, u16)> = state
-            .proxies
-            .read()
-            .iter()
-            .map(|p| {
-                (
-                    p.name.clone(),
-                    p.lan_port,
-                    p.upstream_host.clone(),
-                    p.upstream_port,
-                )
-            })
-            .collect();
-        for (name, lan_port, up_host, up_port) in summaries {
-            write_stderr_raw(format_args!(
-                "Preview [{name}]: {scheme}://{host}:{lan_port}/ -> {up_host}:{up_port}\n"
-            ));
+    let mut tui_task = None;
+    if tui_active {
+        match spawn_tui_dashboard(state.clone(), local_addr.port(), mdns_host_owned.clone()) {
+            Ok(handle) => {
+                tui_task = Some(handle);
+            }
+            Err(err) => {
+                write_stderr_raw(format_args!(
+                    "warning: failed to start --tui dashboard ({err}); falling back to standard output\n"
+                ));
+            }
         }
+    } else if state.config.tui && !state.config.quiet {
+        write_stderr_raw(
+            "warning: --tui requires an interactive terminal; falling back to standard output\n",
+        );
     }
 
-    check_wsl2_warning_stderr(state.network.candidates(), state.config.quiet).await;
-    spawn_no_connection_watchdog(
-        state.auth.clone(),
-        state.lifecycle.clone(),
-        state.config.quiet,
-    );
+    if tui_task.is_none() {
+        let banner = StartupBannerInfo::from_session(
+            &state.config,
+            active_ip,
+            active_iface_name,
+            local_addr.port(),
+            &join_url,
+            state.network.candidates().len(),
+        )
+        .with_mdns_host(mdns_host_owned.as_deref())
+        .with_interactive_tab_switch(can_read_interactive_keys());
+        print_startup_banner_stderr(&banner).context("failed to write startup banner to stderr")?;
+
+        if !state.config.quiet {
+            let scheme = if state.config.tls { "https" } else { "http" };
+            let host = format_host_ip(active_ip);
+            let summaries: Vec<(String, u16, String, u16)> = state
+                .proxies
+                .read()
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        p.lan_port,
+                        p.upstream_host.clone(),
+                        p.upstream_port,
+                    )
+                })
+                .collect();
+            for (name, lan_port, up_host, up_port) in summaries {
+                write_stderr_raw(format_args!(
+                    "Preview [{name}]: {scheme}://{host}:{lan_port}/ -> {up_host}:{up_port}\n"
+                ));
+            }
+        }
+
+        check_wsl2_warning_stderr(state.network.candidates(), state.config.quiet).await;
+        spawn_no_connection_watchdog(
+            state.auth.clone(),
+            state.lifecycle.clone(),
+            state.config.quiet,
+        );
+        spawn_plain_nic_switcher(state.clone(), local_addr.port(), mdns_host_owned);
+    }
 
     state
         .lifecycle
@@ -274,6 +304,10 @@ async fn run_session(
     }
 
     mdns_guard.shutdown_async().await;
+
+    if let Some(handle) = tui_task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
 
     server_res?;
 

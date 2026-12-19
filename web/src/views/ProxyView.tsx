@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "preact/hooks";
 import type { ProxySummary } from "../api/client";
-import { copyText } from "../utils/clipboard";
+import { CopyFallbackDialog } from "../components/CopyFallbackDialog";
+import { useCopyFeedback } from "../utils/useCopyFeedback";
 
 interface ProxyViewProps {
   proxies: ProxySummary[];
@@ -23,53 +23,7 @@ export function buildProxyUrl(
 }
 
 export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
-  const fallbackRef = useRef<HTMLTextAreaElement | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (fallbackUrl === null) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setFallbackUrl(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fallbackUrl]);
-
-  useEffect(() => {
-    if (fallbackUrl !== null && fallbackRef.current) {
-      fallbackRef.current.focus();
-      fallbackRef.current.select();
-      fallbackRef.current.setSelectionRange(0, fallbackUrl.length);
-    }
-  }, [fallbackUrl]);
-
-  async function handleCopy(key: string, url: string) {
-    const ok = await copyText(url);
-    if (ok) {
-      setCopiedKey(key);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopiedKey((current) => (current === key ? null : current));
-      }, 1500);
-    } else {
-      setFallbackUrl(url);
-    }
-  }
+  const { copiedKey, fallbackText, copy, dismissFallback } = useCopyFeedback();
 
   return (
     <div>
@@ -103,7 +57,12 @@ export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
 
                 <div class="proxy-actions">
                   {sessionClosed ? (
-                    <button type="button" class="btn btn-primary" disabled>
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      aria-label={`Open ${proxy.name} preview in new tab`}
+                      disabled
+                    >
                       Open Preview ↗
                     </button>
                   ) : (
@@ -112,6 +71,7 @@ export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
                       href={url}
                       target="_blank"
                       rel="noopener noreferrer"
+                      aria-label={`Open ${proxy.name} preview in new tab`}
                     >
                       Open Preview ↗
                     </a>
@@ -119,7 +79,10 @@ export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
                   <button
                     type="button"
                     class="btn btn-secondary"
-                    onClick={() => void handleCopy(key, url)}
+                    aria-label={
+                      copiedKey === key ? `Copied ${proxy.name} URL` : `Copy ${proxy.name} URL`
+                    }
+                    onClick={() => void copy(key, url)}
                   >
                     {copiedKey === key ? "Copied ✓" : "Copy URL"}
                   </button>
@@ -130,21 +93,7 @@ export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
         </div>
       )}
 
-      {fallbackUrl !== null && (
-        <div class="copy-fallback-toast" role="dialog" aria-label="Manual copy fallback">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-            <strong>Tap Copy</strong>
-            <button
-              type="button"
-              class="btn btn-secondary"
-              onClick={() => setFallbackUrl(null)}
-            >
-              Close
-            </button>
-          </div>
-          <textarea ref={fallbackRef} readOnly value={fallbackUrl} />
-        </div>
-      )}
+      <CopyFallbackDialog text={fallbackText} onClose={dismissFallback} />
     </div>
   );
 }

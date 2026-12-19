@@ -75,6 +75,17 @@ impl PeerStore {
         self.peers.is_empty()
     }
 
+    #[must_use]
+    pub fn list_peers(&self) -> Vec<PeerInfo> {
+        let mut list: Vec<PeerInfo> = self.peers.iter().map(|entry| entry.clone()).collect();
+        list.sort_by(|a, b| {
+            b.joined_at
+                .cmp(&a.joined_at)
+                .then_with(|| a.peer_id.cmp(&b.peer_id))
+        });
+        list
+    }
+
     fn evict_oldest_if_full(&self) {
         while self.peers.len() >= MAX_ACTIVE_PEERS {
             let oldest_key = self

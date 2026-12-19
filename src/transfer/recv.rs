@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 use crate::auth::AuthenticatedPeer;
 use crate::error::AppError;
 use crate::lifecycle::{LifecycleCoordinator, ShutdownReason};
+use crate::net::tty::{sanitize_terminal_label, write_stderr_line};
 use crate::state::AppState;
-use crate::transfer::tus::sanitize_terminal_label;
 
 const RECV_BUF_CAPACITY: usize = 64 * 1024;
 const HEADER_X_FILENAME: &str = "x-filename";
@@ -166,7 +166,7 @@ pub async fn receive_payload(
         return Err(AppError::Internal(msg));
     }
 
-    if !state.config.quiet {
+    if !state.config.quiet && !crate::tui::is_tui_active() {
         let safe_peer = sanitize_terminal_label(&peer.peer_label);
         emit_recv_complete_stderr(bytes_written, filename_hint.as_deref(), &safe_peer);
     }
@@ -229,21 +229,12 @@ impl Stream for ShutdownAfterResponseStream {
 }
 
 fn emit_recv_complete_stderr(bytes_written: u64, filename: Option<&str>, peer_label: &str) {
-    let stderr = io::stderr();
-    let mut handle = stderr.lock();
     match filename {
-        Some(name) => {
-            let _ = writeln!(
-                handle,
-                "Received '{name}' ({bytes_written} bytes) to stdout from {peer_label}"
-            );
-        }
-        None => {
-            let _ = writeln!(
-                handle,
-                "Received {bytes_written} bytes to stdout from {peer_label}"
-            );
-        }
+        Some(name) => write_stderr_line(&format!(
+            "Received '{name}' ({bytes_written} bytes) to stdout from {peer_label}"
+        )),
+        None => write_stderr_line(&format!(
+            "Received {bytes_written} bytes to stdout from {peer_label}"
+        )),
     }
-    let _ = handle.flush();
 }

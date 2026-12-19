@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import type { ScratchItem } from "../api/ws";
-import { copyText } from "../utils/clipboard";
+import { CopyFallbackDialog } from "../components/CopyFallbackDialog";
 import { formatRelativeTime, tokenizeSafeLinks, utf8ByteLength } from "../utils/format";
+import { useCopyFeedback } from "../utils/useCopyFeedback";
 
 interface ScratchpadViewProps {
   items: ScratchItem[];
@@ -25,19 +26,8 @@ export function ScratchpadView({
   onDelete,
 }: ScratchpadViewProps) {
   const [draft, setDraft] = useState("");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [fallbackText, setFallbackText] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const fallbackRef = useRef<HTMLTextAreaElement | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
+  const { copiedKey, fallbackText, copy, dismissFallback } = useCopyFeedback();
 
   useEffect(() => {
     if (items.length === 0) return;
@@ -46,49 +36,14 @@ export function ScratchpadView({
     return () => window.clearInterval(id);
   }, [items.length]);
 
-  useEffect(() => {
-    if (fallbackText === null) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setFallbackText(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fallbackText]);
-
   const draftBytes = utf8ByteLength(draft);
   const isOverLimit = draftBytes > maxItemBytes;
   const canSubmit = !readOnly && !actionsDisabled && draft.trim().length > 0 && !isOverLimit;
-
-  useEffect(() => {
-    if (fallbackText !== null && fallbackRef.current) {
-      fallbackRef.current.focus();
-      fallbackRef.current.select();
-      fallbackRef.current.setSelectionRange(0, fallbackText.length);
-    }
-  }, [fallbackText]);
 
   function handleSubmit() {
     if (!canSubmit) return;
     if (onAdd(draft)) {
       setDraft("");
-    }
-  }
-
-  async function handleCopy(item: ScratchItem) {
-    const ok = await copyText(item.text);
-    if (ok) {
-      setCopiedId(item.id);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopiedId((current) => (current === item.id ? null : current));
-      }, 1500);
-    } else {
-      setFallbackText(item.text);
     }
   }
 
@@ -99,7 +54,7 @@ export function ScratchpadView({
       <h2 class="section-title">Ephemeral Scratchpad</h2>
 
       {error && (
-        <div class="banner error" role="alert" style="margin-bottom: 0.75rem; border-radius: 8px;">
+        <div class="banner error banner-inline" role="alert">
           {error}
         </div>
       )}
@@ -153,14 +108,18 @@ export function ScratchpadView({
                   <button
                     type="button"
                     class="btn btn-secondary"
-                    onClick={() => void handleCopy(item)}
+                    aria-label={
+                      copiedKey === item.id ? "Copied note" : `Copy note from ${item.author}`
+                    }
+                    onClick={() => void copy(item.id, item.text)}
                   >
-                    {copiedId === item.id ? "Copied ✓" : "Copy"}
+                    {copiedKey === item.id ? "Copied ✓" : "Copy"}
                   </button>
                   {!readOnly && (
                     <button
                       type="button"
                       class="btn btn-danger"
+                      aria-label={`Delete note from ${item.author}`}
                       disabled={actionsDisabled}
                       onClick={() => onDelete(item.id)}
                     >
@@ -190,21 +149,7 @@ export function ScratchpadView({
         </div>
       )}
 
-      {fallbackText !== null && (
-        <div class="copy-fallback-toast" role="dialog" aria-label="Manual copy fallback">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-            <strong>Tap Copy</strong>
-            <button
-              type="button"
-              class="btn btn-secondary"
-              onClick={() => setFallbackText(null)}
-            >
-              Close
-            </button>
-          </div>
-          <textarea ref={fallbackRef} readOnly value={fallbackText} />
-        </div>
-      )}
+      <CopyFallbackDialog text={fallbackText} onClose={dismissFallback} />
     </div>
   );
 }

@@ -95,6 +95,11 @@ impl NetworkState {
         self.candidates.get(idx).or_else(|| self.candidates.first())
     }
 
+    #[must_use]
+    pub fn active_index(&self) -> usize {
+        self.selected_idx.load(AtomicOrdering::Acquire)
+    }
+
     pub fn cycle_next(&self) -> Option<&InterfaceCandidate> {
         if self.candidates.is_empty() || self.explicit_bind.is_some() {
             return self.active_candidate();

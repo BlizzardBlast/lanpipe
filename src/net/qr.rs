@@ -26,6 +26,7 @@ pub struct StartupBannerInfo<'a> {
     pub no_qr: bool,
     pub quiet: bool,
     pub bind_is_unspecified: bool,
+    pub interactive_tab_switch: bool,
     pub active_ip: IpAddr,
     pub active_iface_name: Option<&'a str>,
     pub port: u16,
@@ -53,6 +54,7 @@ impl<'a> StartupBannerInfo<'a> {
             no_qr: config.no_qr,
             quiet: config.quiet,
             bind_is_unspecified: config.bind_ip.is_unspecified(),
+            interactive_tab_switch: config.bind_ip.is_unspecified() && candidate_count > 1,
             active_ip,
             active_iface_name,
             port,
@@ -67,6 +69,43 @@ impl<'a> StartupBannerInfo<'a> {
         self.mdns_host = mdns_host;
         self
     }
+
+    #[must_use]
+    pub fn with_interactive_tab_switch(mut self, enabled: bool) -> Self {
+        self.interactive_tab_switch =
+            enabled && self.bind_is_unspecified && self.candidate_count > 1;
+        self
+    }
+}
+
+/// Returns display labels for all active session modes (`FR-1.1`), shared by the CLI banner
+/// and the `--tui` dashboard header (`CR-P2-002`).
+#[must_use]
+pub fn format_mode_labels(
+    capabilities: Capabilities,
+    send_count: usize,
+    proxy_count: usize,
+) -> Vec<String> {
+    let mut modes = Vec::new();
+    if capabilities.send {
+        modes.push(format!("send({send_count})"));
+    }
+    if capabilities.drop {
+        modes.push("drop".to_owned());
+    }
+    if capabilities.pipe_out {
+        modes.push("pipe".to_owned());
+    }
+    if capabilities.recv {
+        modes.push("recv".to_owned());
+    }
+    if capabilities.scratchpad {
+        modes.push("scratchpad".to_owned());
+    }
+    if capabilities.proxy {
+        modes.push(format!("proxy({proxy_count})"));
+    }
+    modes
 }
 
 /// Write startup banner and optional UTF-8 QR code strictly to the provided writer (always `stderr`).
@@ -80,25 +119,7 @@ pub fn write_startup_banner<W: Write>(
         return Ok(());
     }
 
-    let mut modes = Vec::new();
-    if info.capabilities.send {
-        modes.push(format!("send({})", info.send_count));
-    }
-    if info.capabilities.drop {
-        modes.push("drop".to_owned());
-    }
-    if info.capabilities.pipe_out {
-        modes.push("pipe".to_owned());
-    }
-    if info.capabilities.recv {
-        modes.push("recv".to_owned());
-    }
-    if info.capabilities.scratchpad {
-        modes.push("scratchpad".to_owned());
-    }
-    if info.capabilities.proxy {
-        modes.push(format!("proxy({})", info.proxy_count));
-    }
+    let modes = format_mode_labels(info.capabilities, info.send_count, info.proxy_count);
 
     writeln!(writer)?;
     writeln!(
@@ -141,11 +162,19 @@ pub fn write_startup_banner<W: Write>(
     }
 
     if info.candidate_count > 1 && info.bind_is_unspecified {
-        writeln!(
-            writer,
-            "Detected {} LAN interfaces. Press Ctrl+C to stop.",
-            info.candidate_count
-        )?;
+        if info.interactive_tab_switch {
+            writeln!(
+                writer,
+                "Detected {} LAN interfaces. Press Tab to switch LAN interface, Ctrl+C to stop.",
+                info.candidate_count
+            )?;
+        } else {
+            writeln!(
+                writer,
+                "Detected {} LAN interfaces (use --bind <IP> to select another). Press Ctrl+C to stop.",
+                info.candidate_count
+            )?;
+        }
     } else {
         writeln!(writer, "Press Ctrl+C to stop.")?;
     }
@@ -153,10 +182,56 @@ pub fn write_startup_banner<W: Write>(
     writer.flush()
 }
 
+/// Renders an updated QR/connection banner strictly to `writer` (`stderr`) after interactive
+/// `Tab` interface cycling (`FR-2.2`) without restarting listeners or dropping sessions.
+pub fn write_nic_switch_banner<W: Write>(
+    writer: &mut W,
+    info: &StartupBannerInfo<'_>,
+) -> io::Result<()> {
+    writeln!(writer)?;
+    writeln!(writer, "--- Switched LAN interface ---")?;
+
+    let host = format_host_ip(info.active_ip);
+    match info.active_iface_name {
+        Some(name) => writeln!(writer, "Interface: {name} ({host}:{})", info.port)?,
+        None => writeln!(writer, "Listening: {host}:{}", info.port)?,
+    }
+    writeln!(writer, "Join URL:  {}", info.join_url)?;
+    if let Some(mdns_host) = info.mdns_host {
+        let scheme = if info.tls { "https" } else { "http" };
+        writeln!(writer, "mDNS Host: {scheme}://{mdns_host}:{}", info.port)?;
+    }
+
+    if !info.no_qr {
+        match render_qr_string(info.join_url) {
+            Ok(qr) => {
+                writeln!(writer)?;
+                write!(writer, "{qr}")?;
+            }
+            Err(err) => {
+                writeln!(writer, "(QR rendering unavailable: {err})")?;
+            }
+        }
+    }
+
+    writeln!(
+        writer,
+        "Press Tab to switch LAN interface ({} available), Ctrl+C to stop.",
+        info.candidate_count
+    )?;
+    writer.flush()
+}
+
 pub fn print_startup_banner_stderr(info: &StartupBannerInfo<'_>) -> io::Result<()> {
     let stderr = io::stderr();
     let mut handle = stderr.lock();
     write_startup_banner(&mut handle, info)
+}
+
+pub fn print_nic_switch_banner_stderr(info: &StartupBannerInfo<'_>) -> io::Result<()> {
+    let stderr = io::stderr();
+    let mut handle = stderr.lock();
+    write_nic_switch_banner(&mut handle, info)
 }
 
 #[cfg(test)]
@@ -205,5 +280,59 @@ mod tests {
         assert!(s_with.contains(&url));
         assert!(s_without.contains(&url));
         assert!(s_with.len() > s_without.len() + 200);
+    }
+
+    #[test]
+    fn nic_switch_banner_renders_updated_interface_and_respects_no_qr() {
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+        let url = build_join_url(false, ip, 49155, "tok");
+
+        let cli_qr = Cli::try_parse_from(["lanpipe"]).unwrap();
+        let cfg_qr = cli_qr.resolve_config(true).unwrap();
+        let info_qr = StartupBannerInfo::from_session(&cfg_qr, ip, Some("eth0"), 49155, &url, 2)
+            .with_mdns_host(Some("lanpipe-beef.local"));
+        let mut with_qr = Vec::new();
+        write_nic_switch_banner(&mut with_qr, &info_qr).unwrap();
+        let text = String::from_utf8(with_qr).unwrap();
+        assert!(text.contains("Switched LAN interface"));
+        assert!(text.contains("eth0 (192.168.1.99:49155)"));
+        assert!(text.contains(&url));
+        assert!(text.contains("mDNS Host: http://lanpipe-beef.local:49155"));
+        assert!(text.contains("Press Tab to switch LAN interface (2 available)"));
+
+        let cli_no_qr = Cli::try_parse_from(["lanpipe", "--no-qr"]).unwrap();
+        let cfg_no_qr = cli_no_qr.resolve_config(true).unwrap();
+        let info_no_qr =
+            StartupBannerInfo::from_session(&cfg_no_qr, ip, Some("eth0"), 49155, &url, 2);
+        let mut without_qr = Vec::new();
+        write_nic_switch_banner(&mut without_qr, &info_no_qr).unwrap();
+        let text_no_qr = String::from_utf8(without_qr).unwrap();
+        assert!(text_no_qr.contains(&url));
+        assert!(text.len() > text_no_qr.len() + 200);
+    }
+
+    #[test]
+    fn startup_banner_omits_tab_hint_when_non_interactive() {
+        let cli = Cli::try_parse_from(["lanpipe", "--no-qr"]).unwrap();
+        let cfg = cli.resolve_config(true).unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+        let url = build_join_url(false, ip, 49152, "tok");
+
+        let info_interactive =
+            StartupBannerInfo::from_session(&cfg, ip, Some("en0"), 49152, &url, 2)
+                .with_interactive_tab_switch(true);
+        let mut buf_interactive = Vec::new();
+        write_startup_banner(&mut buf_interactive, &info_interactive).unwrap();
+        let text_interactive = String::from_utf8(buf_interactive).unwrap();
+        assert!(text_interactive.contains("Press Tab to switch LAN interface"));
+
+        let info_non_interactive =
+            StartupBannerInfo::from_session(&cfg, ip, Some("en0"), 49152, &url, 2)
+                .with_interactive_tab_switch(false);
+        let mut buf_non_interactive = Vec::new();
+        write_startup_banner(&mut buf_non_interactive, &info_non_interactive).unwrap();
+        let text_non_interactive = String::from_utf8(buf_non_interactive).unwrap();
+        assert!(!text_non_interactive.contains("Press Tab"));
+        assert!(text_non_interactive.contains("--bind <IP>"));
     }
 }

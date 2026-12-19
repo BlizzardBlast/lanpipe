@@ -10,4 +10,4 @@ pub use recv::RecvGate;
 pub use registry::{
     ReceivedFileRecord, ResourceDescriptor, ResourceEntry, ResourceKind, ResourceRegistry,
 };
-pub use tus::UploadManager;
+pub use tus::{ActiveUploadSnapshot, UploadManager};

@@ -35,6 +35,8 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
   const [dragOver, setDragOver] = useState(false);
   const [status, setStatus] = useState<RecvState>({ kind: "ready" });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fileTabRef = useRef<HTMLButtonElement | null>(null);
+  const textTabRef = useRef<HTMLButtonElement | null>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
 
   useEffect(() => {
@@ -125,6 +127,22 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
     xhr.send(payload);
   }
 
+  function handleModeKeyDown(e: KeyboardEvent) {
+    if (isBusy) return;
+    let next: RecvMode | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      next = mode === "file" ? "text" : "file";
+    } else if (e.key === "Home") {
+      next = "file";
+    } else if (e.key === "End") {
+      next = "text";
+    }
+    if (!next) return;
+    e.preventDefault();
+    setMode(next);
+    (next === "file" ? fileTabRef : textTabRef).current?.focus();
+  }
+
   const pct =
     status.kind === "sending" && status.total > 0
       ? Math.min(100, Math.round((status.loaded / status.total) * 100))
@@ -140,114 +158,141 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
       </p>
 
       {status.kind === "delivered" ? (
-        <div class="banner ok" role="status" style="border-radius: 8px;">
+        <div class="banner ok banner-rounded" role="status">
           Delivered! Host terminal received {formatBytes(status.bytesWritten)} (
           {status.bytesWritten.toLocaleString()} bytes). You may close this tab.
         </div>
       ) : status.kind === "claimed" ? (
-        <div class="banner warn" role="alert" style="border-radius: 8px;">
+        <div class="banner warn banner-rounded" role="alert">
           Another device already sent data to this session.
         </div>
       ) : (
         <>
           {status.kind === "error" && (
-            <div class="banner error" role="alert" style="margin-bottom: 0.9rem; border-radius: 8px;">
+            <div class="banner error banner-inline banner-inline-md" role="alert">
               {status.message}
             </div>
           )}
 
           <div class="mode-toggle" role="tablist" aria-label="Payload type">
             <button
+              id="recv-tab-file"
+              ref={fileTabRef}
               type="button"
               role="tab"
               aria-selected={mode === "file"}
+              aria-controls="recv-panel-file"
+              tabIndex={mode === "file" ? 0 : -1}
               class={`btn ${mode === "file" ? "btn-primary" : "btn-secondary"}`}
               disabled={isBusy}
               onClick={() => setMode("file")}
+              onKeyDown={handleModeKeyDown}
             >
               File
             </button>
             <button
+              id="recv-tab-text"
+              ref={textTabRef}
               type="button"
               role="tab"
               aria-selected={mode === "text"}
+              aria-controls="recv-panel-text"
+              tabIndex={mode === "text" ? 0 : -1}
               class={`btn ${mode === "text" ? "btn-primary" : "btn-secondary"}`}
               disabled={isBusy}
               onClick={() => setMode("text")}
+              onKeyDown={handleModeKeyDown}
             >
               Text
             </button>
           </div>
 
-          {mode === "file" ? (
-            <div
-              class={`dropzone ${dragOver ? "drag-over" : ""}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                if (!isBusy && !sessionClosed) setDragOver(true);
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOver(false);
-                if (isBusy || sessionClosed) return;
-                const file = e.dataTransfer?.files?.[0] ?? null;
-                if (file) {
-                  setSelectedFile(file);
-                  if (status.kind === "error") setStatus({ kind: "ready" });
-                }
-              }}
-            >
-              <input
-                ref={fileInputRef}
-                type="file"
-                class="sr-only"
-                aria-label="Choose file to send"
-                disabled={isBusy || sessionClosed}
-                onChange={(e) => {
-                  const file = e.currentTarget.files?.[0] ?? null;
-                  setSelectedFile(file);
-                  if (status.kind === "error") setStatus({ kind: "ready" });
+          <div
+            id={`recv-panel-${mode}`}
+            role="tabpanel"
+            aria-labelledby={`recv-tab-${mode}`}
+          >
+            {mode === "file" ? (
+              <div
+                class={`dropzone ${dragOver ? "drag-over" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!isBusy && !sessionClosed) setDragOver(true);
                 }}
-              />
-              {selectedFile ? (
-                <div class="dropzone-selected">
-                  <div class="file-name">{selectedFile.name}</div>
-                  <div class="file-sub">{formatBytes(selectedFile.size)}</div>
-                </div>
-              ) : (
-                <p class="dropzone-hint">Drop a single file here or tap to choose.</p>
-              )}
-              <button
-                type="button"
-                class="btn btn-secondary"
-                disabled={isBusy || sessionClosed}
-                onClick={() => fileInputRef.current?.click()}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOver(false);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  if (isBusy || sessionClosed) return;
+                  const file = e.dataTransfer?.files?.[0] ?? null;
+                  if (file) {
+                    setSelectedFile(file);
+                    if (status.kind === "error") setStatus({ kind: "ready" });
+                  }
+                }}
               >
-                {selectedFile ? "Change File" : "Select File"}
-              </button>
-            </div>
-          ) : (
-            <div class="composer" style="margin-bottom: 0.75rem;">
-              <textarea
-                aria-label="Text payload to send to host stdout"
-                placeholder="Paste text or JSON to pipe into host stdout…"
-                value={textPayload}
-                disabled={isBusy || sessionClosed}
-                onInput={(e) => {
-                  setTextPayload(e.currentTarget.value);
-                  if (status.kind === "error") setStatus({ kind: "ready" });
-                }}
-              />
-              <div class="byte-counter">
-                {utf8ByteLength(textPayload).toLocaleString()} bytes
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  class="sr-only"
+                  aria-label="Choose file to send"
+                  disabled={isBusy || sessionClosed}
+                  onChange={(e) => {
+                    const file = e.currentTarget.files?.[0] ?? null;
+                    setSelectedFile(file);
+                    if (status.kind === "error") setStatus({ kind: "ready" });
+                  }}
+                />
+                {selectedFile ? (
+                  <div class="dropzone-selected">
+                    <div class="file-name">{selectedFile.name}</div>
+                    <div class="file-sub">{formatBytes(selectedFile.size)}</div>
+                  </div>
+                ) : (
+                  <p class="dropzone-hint">Drop a single file here or tap to choose.</p>
+                )}
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  disabled={isBusy || sessionClosed}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {selectedFile ? "Change File" : "Select File"}
+                </button>
               </div>
-            </div>
-          )}
+            ) : (
+              <div class="composer recv-composer">
+                <textarea
+                  aria-label="Text payload to send to host stdout"
+                  placeholder="Paste text or JSON to pipe into host stdout…"
+                  value={textPayload}
+                  disabled={isBusy || sessionClosed}
+                  onInput={(e) => {
+                    setTextPayload(e.currentTarget.value);
+                    if (status.kind === "error") setStatus({ kind: "ready" });
+                  }}
+                />
+                <div class="byte-counter">
+                  {utf8ByteLength(textPayload).toLocaleString()} bytes
+                </div>
+              </div>
+            )}
+          </div>
 
           {status.kind === "sending" && (
             <div class="recv-progress" aria-live="polite">
-              <div class="progress-track">
+              <div
+                class="progress-track"
+                role="progressbar"
+                aria-label="Send progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={pct}
+              >
                 <div class="progress-fill" style={`width: ${pct}%`} />
               </div>
               <div class="file-sub">

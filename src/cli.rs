@@ -247,6 +247,12 @@ impl Cli {
             ));
         }
 
+        if self.tui && self.quiet {
+            return Err(CliValidationError::InvalidUsage(
+                "--tui cannot be combined with --quiet".to_owned(),
+            ));
+        }
+
         if is_recv && (!self.paths.is_empty() || self.drop.is_some() || !self.proxy.is_empty()) {
             return Err(CliValidationError::InvalidUsage(
                 "`recv` mode cannot be combined with Send paths, --drop, or --proxy".to_owned(),
@@ -614,5 +620,15 @@ mod tests {
         let cli = Cli::try_parse_from(["lanpipe", "--drop", file.to_str().unwrap()]).unwrap();
         let err = cli.resolve_config(true).unwrap_err();
         assert!(err.to_string().contains("not a directory"));
+    }
+
+    #[test]
+    fn rejects_tui_with_quiet() {
+        let cli = Cli::try_parse_from(["lanpipe", "--tui", "--quiet"]).unwrap();
+        let err = cli.resolve_config(true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--tui cannot be combined with --quiet")
+        );
     }
 }

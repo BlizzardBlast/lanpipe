@@ -82,6 +82,34 @@ export function enabledTabs(caps: SessionCapabilities): TabDescriptor[] {
   return tabs;
 }
 
+const THEME_STORAGE_KEY = "lanpipe.theme";
+type ThemePreference = "auto" | "light" | "dark";
+
+function readStoredTheme(): ThemePreference {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return raw === "light" || raw === "dark" ? raw : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function storeTheme(theme: "light" | "dark"): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Storage unavailable (private mode / strict browser policy)
+  }
+}
+
+function readSystemDark(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+  );
+}
+
 export function App() {
   const [session, setSession] = useState<SessionManifest | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -95,11 +123,13 @@ export function App() {
   const [scratchItems, setScratchItems] = useState<ScratchItem[]>([]);
   const [scratchError, setScratchError] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<string | null>(null);
-  const [theme, setTheme] = useState<"auto" | "light" | "dark">("auto");
+  const [theme, setTheme] = useState<ThemePreference>(readStoredTheme);
+  const [systemDark, setSystemDark] = useState<boolean>(readSystemDark);
   const socketRef = useRef<LanpipeSocket | null>(null);
   const uploadQueueRef = useRef<TusUploadQueue | null>(null);
   const pipeBufferLinesRef = useRef<number>(DEFAULT_PIPE_BUFFER_LINES);
   const refreshSessionRef = useRef<() => void>(() => {});
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   useEffect(() => {
     const root = document.documentElement;
@@ -109,6 +139,20 @@ export function App() {
       root.setAttribute("data-theme", theme);
     }
   }, [theme]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemDark(mq.matches);
+    if (typeof mq.addEventListener !== "function") {
+      return;
+    }
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -344,18 +388,36 @@ export function App() {
     return () => window.clearInterval(id);
   }, [session?.expires_at]);
 
-  const isEffectiveDark =
-    theme === "dark" ||
-    (theme === "auto" &&
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const isEffectiveDark = theme === "dark" || (theme === "auto" && systemDark);
 
   function toggleTheme() {
-    setTheme(isEffectiveDark ? "light" : "dark");
+    const next: "light" | "dark" = isEffectiveDark ? "light" : "dark";
+    setTheme(next);
+    storeTheme(next);
   }
 
   const tabs = session ? enabledTabs(session.capabilities) : [];
+
+  function handleTabKeyDown(e: KeyboardEvent, index: number) {
+    if (tabs.length === 0) return;
+    let nextIndex = -1;
+    if (e.key === "ArrowRight") {
+      nextIndex = (index + 1) % tabs.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = tabs.length - 1;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    const nextTab = tabs[nextIndex];
+    setActiveTab(nextTab.id);
+    tabRefs.current[nextTab.id]?.focus();
+  }
+
   const statusLabel =
     connState === "live"
       ? "Live"
@@ -365,9 +427,32 @@ export function App() {
 
   return (
     <div class="shell">
+      <a href="#main-content" class="skip-link">
+        Skip to content
+      </a>
       <header class="topbar">
         <div class="brand-group">
-          <span class="brand">lanpipe</span>
+          <span class="brand">
+            <svg
+              class="brand-mark"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4 12h6" />
+              <path d="M14 12h6" />
+              <circle cx="12" cy="12" r="2.25" />
+              <path d="M7.5 6.5a8 8 0 0 1 9 0" />
+              <path d="M7.5 17.5a8 8 0 0 0 9 0" />
+            </svg>
+            lanpipe
+          </span>
           <span class="status-pill" aria-live="polite">
             <span class={`status-dot ${connState}`} />
             {statusLabel}
@@ -382,6 +467,36 @@ export function App() {
             aria-label="Toggle color theme"
             onClick={toggleTheme}
           >
+            {isEffectiveDark ? (
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+            ) : (
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+            )}
             {isEffectiveDark ? "Light" : "Dark"}
           </button>
         </div>
@@ -389,14 +504,21 @@ export function App() {
 
       {session && tabs.length > 0 && (
         <nav class="tabs" role="tablist" aria-label="Workspace sections">
-          {tabs.map((tab) => (
+          {tabs.map((tab, index) => (
             <button
               key={tab.id}
+              id={`tab-${tab.id}`}
+              ref={(el) => {
+                tabRefs.current[tab.id] = el;
+              }}
               type="button"
               role="tab"
               aria-selected={activeTab === tab.id}
+              aria-controls={`panel-${tab.id}`}
+              tabIndex={activeTab === tab.id ? 0 : -1}
               class={`tab-btn ${activeTab === tab.id ? "active" : ""}`}
               onClick={() => setActiveTab(tab.id)}
+              onKeyDown={(e) => handleTabKeyDown(e, index)}
             >
               {tab.label}
             </button>
@@ -416,7 +538,11 @@ export function App() {
         </div>
       )}
 
-      <main class={`content ${activeTab === "pipe" ? "content-wide" : ""}`}>
+      <main
+        id="main-content"
+        tabIndex={-1}
+        class={`content ${activeTab === "pipe" ? "content-wide" : ""}`}
+      >
         {bootError ? (
           <div class="empty-state" role="alert">
             {bootError}
@@ -425,42 +551,54 @@ export function App() {
           <div class="empty-state">Connecting to lanpipe session…</div>
         ) : session.capabilities.recv ? (
           <RecvView sessionClosed={connState === "closed"} />
-        ) : activeTab === "files" ? (
-          <FilesView
-            shared={files.shared}
-            received={files.received}
-            canSend={session.capabilities.send}
-            canDrop={session.capabilities.drop}
-            readOnly={session.read_only}
-            sessionClosed={connState === "closed"}
-            remainingUploadBytes={session.limits.remaining_upload_bytes}
-            onConflict={session.limits.on_conflict}
-            loading={filesLoading}
-            error={filesError}
-            uploads={uploads}
-            onEnqueue={(items: TusUploadItem[]) => uploadQueueRef.current?.enqueue(items)}
-            onPause={(id: string) => uploadQueueRef.current?.pause(id)}
-            onResume={(id: string) => uploadQueueRef.current?.resume(id)}
-            onCancel={(id: string) => uploadQueueRef.current?.cancel(id)}
-            onClearFinished={() => uploadQueueRef.current?.clearFinished()}
-          />
-        ) : activeTab === "scratchpad" ? (
-          <ScratchpadView
-            items={scratchItems}
-            maxItemBytes={session.limits.max_scratchpad_item_bytes}
-            readOnly={session.read_only}
-            sessionClosed={connState === "closed"}
-            actionsDisabled={connState !== "live"}
-            error={scratchError}
-            onAdd={(text) => socketRef.current?.sendScratchpadAdd(text) ?? false}
-            onDelete={(id) => {
-              socketRef.current?.sendScratchpadDelete(id);
-            }}
-          />
-        ) : activeTab === "pipe" ? (
-          <PipeView logState={pipeLog} sessionClosed={connState === "closed"} />
         ) : (
-          <ProxyView proxies={session.proxies} sessionClosed={connState === "closed"} />
+          <>
+            <h1 class="sr-only">lanpipe Workspace</h1>
+            <div
+              id={`panel-${activeTab}`}
+              role="tabpanel"
+              aria-labelledby={`tab-${activeTab}`}
+              class={activeTab === "pipe" ? "pipe-panel-host" : undefined}
+            >
+              {activeTab === "files" ? (
+                <FilesView
+                  shared={files.shared}
+                  received={files.received}
+                  canSend={session.capabilities.send}
+                  canDrop={session.capabilities.drop}
+                  readOnly={session.read_only}
+                  sessionClosed={connState === "closed"}
+                  remainingUploadBytes={session.limits.remaining_upload_bytes}
+                  onConflict={session.limits.on_conflict}
+                  loading={filesLoading}
+                  error={filesError}
+                  uploads={uploads}
+                  onEnqueue={(items: TusUploadItem[]) => uploadQueueRef.current?.enqueue(items)}
+                  onPause={(id: string) => uploadQueueRef.current?.pause(id)}
+                  onResume={(id: string) => uploadQueueRef.current?.resume(id)}
+                  onCancel={(id: string) => uploadQueueRef.current?.cancel(id)}
+                  onClearFinished={() => uploadQueueRef.current?.clearFinished()}
+                />
+              ) : activeTab === "scratchpad" ? (
+                <ScratchpadView
+                  items={scratchItems}
+                  maxItemBytes={session.limits.max_scratchpad_item_bytes}
+                  readOnly={session.read_only}
+                  sessionClosed={connState === "closed"}
+                  actionsDisabled={connState !== "live"}
+                  error={scratchError}
+                  onAdd={(text) => socketRef.current?.sendScratchpadAdd(text) ?? false}
+                  onDelete={(id) => {
+                    socketRef.current?.sendScratchpadDelete(id);
+                  }}
+                />
+              ) : activeTab === "pipe" ? (
+                <PipeView logState={pipeLog} sessionClosed={connState === "closed"} />
+              ) : (
+                <ProxyView proxies={session.proxies} sessionClosed={connState === "closed"} />
+              )}
+            </div>
+          </>
         )}
       </main>
     </div>

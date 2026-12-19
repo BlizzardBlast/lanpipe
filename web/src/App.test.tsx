@@ -51,6 +51,8 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
   afterEach(() => {
     FakeWebSocket.instances = [];
     document.body.innerHTML = "";
+    document.documentElement.removeAttribute("data-theme");
+    window.localStorage.removeItem("lanpipe.theme");
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -328,6 +330,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     const copyBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => b.textContent === "Copy",
     ) as HTMLButtonElement;
+    copyBtn.focus();
     copyBtn.click();
 
     await vi.waitFor(() => {
@@ -337,6 +340,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await vi.waitFor(() => {
       expect(container.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(copyBtn);
     });
   });
 
@@ -852,6 +856,8 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
   afterEach(() => {
     FakeWebSocket.instances = [];
     document.body.innerHTML = "";
+    document.documentElement.removeAttribute("data-theme");
+    window.localStorage.removeItem("lanpipe.theme");
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -1010,6 +1016,168 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
       ) as HTMLButtonElement[];
       expect(disabledBtns.length).toBe(2);
       expect(disabledBtns.every((b) => b.disabled)).toBe(true);
+    });
+  });
+
+  it("supports skip link, WAI-ARIA tabs keyboard navigation, and upload progressbar ARIA (CR-P2-005)", async () => {
+    const manifest = mockManifest({
+      primary_tab: "files",
+      capabilities: {
+        send: true,
+        drop: true,
+        pipe_out: false,
+        recv: false,
+        scratchpad: true,
+        proxy: true,
+      },
+      limits: {
+        max_upload_bytes: 1024 * 1024,
+        remaining_upload_bytes: 1024 * 1024,
+        max_scratchpad_item_bytes: 65536,
+        on_conflict: "rename",
+      },
+      proxies: [{ name: "web", upstream_port: 3000, lan_port: 49300, online: true }],
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/session") {
+          return new Response(JSON.stringify(manifest), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/files") {
+          return new Response(JSON.stringify({ shared: [], received: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url === "/api/uploads" && method === "POST") {
+          return new Response(null, {
+            status: 201,
+            headers: { Location: "/api/uploads/u-aria", "Upload-Offset": "0" },
+          });
+        }
+        if (url === "/api/uploads/u-aria" && method === "PATCH") {
+          return new Response(null, { status: 204, headers: { "Upload-Offset": "64" } });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3);
+    });
+
+    const skipLink = container.querySelector('a.skip-link[href="#main-content"]');
+    expect(skipLink).not.toBeNull();
+    const headings = container.querySelectorAll("h1");
+    expect(headings).toHaveLength(1);
+    expect(headings[0].textContent).toBe("lanpipe Workspace");
+
+    const tabs = Array.from(container.querySelectorAll('[role="tab"]')) as HTMLButtonElement[];
+    expect(tabs[0].id).toBe("tab-files");
+    expect(tabs[0].getAttribute("aria-controls")).toBe("panel-files");
+    expect(tabs[0].getAttribute("tabindex")).toBe("0");
+    expect(tabs[1].getAttribute("tabindex")).toBe("-1");
+    expect(container.querySelector('[role="tabpanel"]')?.getAttribute("aria-labelledby")).toBe(
+      "tab-files",
+    );
+
+    // ArrowRight moves to Scratchpad and moves focus
+    tabs[0].focus();
+    tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await vi.waitFor(() => {
+      expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(container.querySelector('[role="tabpanel"]')?.id).toBe("panel-scratchpad");
+    });
+
+    // End jumps to Previews, Home jumps back to Files, ArrowLeft wraps to Previews
+    tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    await vi.waitFor(() => {
+      expect(tabs[2].getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(tabs[2]);
+    });
+    tabs[2].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    await vi.waitFor(() => {
+      expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(tabs[0]);
+    });
+
+    // Enqueue upload and assert progressbar ARIA attributes
+    const input = container.querySelector(
+      '[aria-label="Select files to upload"]',
+    ) as HTMLInputElement;
+    const file = new File([new Uint8Array(64)], "aria-check.bin", { lastModified: 1 });
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await vi.waitFor(() => {
+      const bar = container.querySelector('[role="progressbar"]');
+      expect(bar).not.toBeNull();
+      expect(bar?.getAttribute("aria-valuemin")).toBe("0");
+      expect(bar?.getAttribute("aria-valuemax")).toBe("100");
+      expect(bar?.getAttribute("aria-valuenow")).toBe("100");
+    });
+  });
+
+  it("persists manual theme toggle in localStorage and restores it on reload (CR-P3-005)", async () => {
+    const manifest = mockManifest({
+      primary_tab: "scratchpad",
+      capabilities: {
+        send: false,
+        drop: false,
+        pipe_out: false,
+        recv: false,
+        scratchpad: true,
+        proxy: false,
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify(manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Toggle color theme"]')).not.toBeNull();
+    });
+    const toggleBtn = container.querySelector(
+      '[aria-label="Toggle color theme"]',
+    ) as HTMLButtonElement;
+    toggleBtn.click();
+
+    await vi.waitFor(() => {
+      expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+      expect(window.localStorage.getItem("lanpipe.theme")).toBe("dark");
+    });
+
+    // Re-mount App to confirm stored theme is restored cleanly
+    render(null, container);
+    document.documentElement.removeAttribute("data-theme");
+    render(<App />, container);
+
+    await vi.waitFor(() => {
+      expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
     });
   });
 });

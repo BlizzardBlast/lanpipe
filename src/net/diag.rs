@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::auth::AuthService;
 use crate::lifecycle::LifecycleCoordinator;
 use crate::net::interfaces::InterfaceCandidate;
+use crate::net::tty::write_stderr_line;
 
 pub const NO_CONNECTION_HINT_DELAY: Duration = Duration::from_secs(20);
 
@@ -89,10 +90,8 @@ pub fn spawn_no_connection_watchdog(
             () = cancel.cancelled() => {}
             () = tokio::time::sleep(NO_CONNECTION_HINT_DELAY) => {
                 if !auth.has_any_peer_connected() {
-                    let stderr = io::stderr();
-                    let mut handle = stderr.lock();
-                    let _ = writeln!(handle, "\n{NO_CONNECTION_HINT}");
-                    let _ = handle.flush();
+                    write_stderr_line("");
+                    write_stderr_line(NO_CONNECTION_HINT);
                 }
             }
         }

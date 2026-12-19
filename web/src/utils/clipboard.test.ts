@@ -3,6 +3,7 @@ import { copyText } from "./clipboard";
 
 describe("copyText plain-HTTP clipboard resilience (FR-5.2)", () => {
   afterEach(() => {
+    document.body.innerHTML = "";
     vi.restoreAllMocks();
   });
 
@@ -19,7 +20,7 @@ describe("copyText plain-HTTP clipboard resilience (FR-5.2)", () => {
     expect(writeText).toHaveBeenCalledWith("hello secure");
   });
 
-  it("falls back to execCommand('copy') over plain HTTP", async () => {
+  it("falls back to execCommand('copy') over plain HTTP and restores focus", async () => {
     Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
     const execCommand = vi.fn().mockReturnValue(true);
     Object.defineProperty(document, "execCommand", {
@@ -27,10 +28,15 @@ describe("copyText plain-HTTP clipboard resilience (FR-5.2)", () => {
       configurable: true,
     });
 
+    const btn = document.createElement("button");
+    document.body.appendChild(btn);
+    btn.focus();
+
     const ok = await copyText("http://192.168.1.42:8080");
     expect(ok).toBe(true);
     expect(execCommand).toHaveBeenCalledWith("copy");
     expect(document.querySelector("textarea")).toBeNull();
+    expect(document.activeElement).toBe(btn);
   });
 
   it("returns false cleanly when both clipboard paths fail", async () => {
