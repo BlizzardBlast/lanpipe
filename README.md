@@ -14,9 +14,9 @@ With one terminal command, `lanpipe` spawns an ephemeral, capability-secured loc
 
 `lanpipe` composes four local-network developer workflows inside one ephemeral session:
 
-1. **Resumable File & Folder Transfers** — Disk-streamed `tus` v1.0.0 chunked uploads, HTTP `Range` downloads, and on-the-fly streamed folder ZIP archives with O(1) memory footprint.
-2. **Live CLI Pipe & Reverse Pipe** — Stream `stdin` build/server logs with ANSI color rendering and non-blocking backpressure (`cmd | lanpipe`), or receive browser uploads straight into `stdout` (`lanpipe recv > out.bin`).
-3. **Ephemeral Bidirectional Scratchpad** — Volatile, memory-only snippets, code blocks, and auto-linked URLs synced over WebSockets with plain-HTTP mobile clipboard resilience.
+1. **Resumable File & Folder Transfers** — Disk-streamed `tus` v1.0.0 chunked uploads with strict path/symlink containment, HTTP `Range` downloads, and on-the-fly streamed folder ZIP archives with O(1) memory footprint.
+2. **Live CLI Pipe & Reverse Pipe** — Stream `stdin` build/server logs with XSS-safe ANSI color rendering and non-blocking backpressure (`cmd | lanpipe`), or receive browser uploads straight into `stdout` (`lanpipe recv > out.bin`).
+3. **Ephemeral Bidirectional Scratchpad** — Volatile, memory-only snippets, code blocks, and auto-linked URLs synced over WebSockets with plain-HTTP mobile clipboard resilience and manual copy fallback.
 4. **Authenticated Localhost Previews (`--proxy`)** — Expose `127.0.0.1:<port>` dev servers on dedicated ephemeral LAN ports with full root-path preservation, `Host` header rewriting, and WebSocket HMR intact—protected by the same session cookie.
 
 ---
@@ -27,15 +27,17 @@ With one terminal command, `lanpipe` spawns an ephemeral, capability-secured loc
 
 * **256-bit Capability Token → Signed Cookie (`SEC-1`):** Fresh `OsRng` capability token in `/join?t=...` verified in constant time (`subtle`), immediately exchanged for an HMAC-SHA256 `HttpOnly; SameSite=Strict; Path=/` cookie (`+ Secure` with `--tls`) via `303 See Other` with `Cache-Control: no-store`.
 * **Zero Implicit Filesystem Exposure (`SEC-2`):** Running `lanpipe` with no positional paths never exposes `$PWD`.
+* **Upload Path Containment & Quotas (`SEC-3`):** Strict `path_guard` defense against path traversal, reserved device names, and symlink escapes; staging under `.lanpipe-staging/` with atomic final rename and enforced session quotas.
 * **Cross-Site & DNS-Rebinding Defense (`SEC-4`):** Strict server-side `Origin` allowlist on authenticated API and WebSocket requests, plus `CSP`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`.
-* **Strict `stdout` / `stderr` Separation (`ADR-006`):** All banners, QR codes, diagnostics, and tracing logs write exclusively to `stderr`; `stdout` is strictly reserved for raw payload bytes in `lanpipe recv`.
+* **Authenticated Reverse Proxy (`SEC-5`):** Loopback-only upstreams by default (explicit opt-in required otherwise) protected by the same `lanpipe_sid` cookie middleware.
+* **Strict `stdout` / `stderr` Separation (`ADR-006`):** All banners, QR codes, TUI rendering, diagnostics, and tracing logs write exclusively to `stderr`; `stdout` is strictly reserved for raw payload bytes in `lanpipe recv`.
 * **Memory Safety & Panic Isolation:** `#![forbid(unsafe_code)]` crate-wide, zero `.unwrap()`/`.expect()` on untrusted or I/O paths, and `CatchPanicLayer` returning sanitized `500` JSON envelopes.
 
 ---
 
-## Quick Start (Current Milestone: M1)
+## Quick Start
 
-> **Status:** Milestones **M0** and **M1** (Foundation, Embedded Preact/TypeScript SPA via `rust-embed`, HTTP `Range` downloads, streaming folder ZIPs via `async_zip`, and real-time volatile Scratchpad over `/ws`) are complete. See the [Roadmap](#milestone-roadmap) below for upcoming milestones.
+> **Status:** All planned engineering milestones (**M0–M5**) are complete and passing CI on Linux, macOS, and Windows.
 
 ### Prerequisites
 
@@ -48,8 +50,23 @@ With one terminal command, `lanpipe` spawns an ephemeral, capability-secured loc
 # 1. Build the embedded SPA once
 cd web && npm ci && npm run build && cd ..
 
-# 2. Build & share files/folders (prints QR code & join URL strictly to stderr)
+# 2. Share files or folders (prints QR code & join URL strictly to stderr)
 cargo run -- ./report.pdf ./project-folder --ttl 15m
+
+# Receive resumable file/folder uploads into a directory with a quota
+cargo run -- --drop ./inbox --max-upload-size 2GB
+
+# Stream live CLI logs to LAN browsers (ANSI colors, search, lag recovery)
+npm run dev 2>&1 | cargo run -- --ttl 30m
+
+# Reverse pipe: receive one browser upload directly to host stdout
+cargo run -- recv > received.bin
+
+# Authenticated localhost previews with ephemeral TLS & mDNS
+cargo run -- --proxy web=5173 --proxy api=8080 --tls --mdns
+
+# Interactive live terminal dashboard (stderr/tty)
+cargo run -- --tui --drop ./inbox
 
 # Scratchpad-only room with read-only lock and no QR
 cargo run -- --read-only --bind 127.0.0.1 --port 8080 --no-qr
@@ -66,9 +83,9 @@ USAGE:
     lanpipe recv [OPTIONS]
 
 OPTIONS:
-    -d, --drop <DIR>                   Enable uploads into target directory
-    -p, --proxy <[NAME=][HOST:]PORT>   Reverse-proxy localhost:<PORT> on an ephemeral LAN port
-        --allow-non-loopback-proxy     Permit non-loopback upstream hosts in --proxy
+    -d, --drop <DIR>                   Enable uploads into target directory (created if missing)
+    -p, --proxy <[NAME=][HOST:]PORT>   Reverse-proxy localhost:<PORT> on an ephemeral LAN port (repeatable)
+        --allow-non-loopback-proxy     Permit non-loopback upstream hosts in --proxy (SEC-5)
         --pad / --no-pad               Explicitly enable or disable Scratchpad tab
     -r, --read-only                    Disallow all uploads, peer scratchpad writes, and recv
         --ttl <DURATION>               Auto-shutdown after wall-clock duration (e.g., 15m, 2h)
@@ -76,14 +93,35 @@ OPTIONS:
         --once                         Auto-shutdown after first completed download or upload
         --on-conflict <POLICY>         rename | overwrite | reject [default: rename]
         --max-upload-size <SIZE>       Max total upload quota (e.g., 5GB, 500MB)
+        --pipe-buffer-lines <N>        Max lines retained in Pipe Out ring buffer [default: 5000]
+        --pipe-buffer-mb <N>           Max MiB retained in Pipe Out ring buffer [default: 10]
         --bind <IP>                    Specific IP address to bind [default: 0.0.0.0]
         --port <PORT>                  Workspace TCP port [default: 0 = ephemeral]
         --mdns                         Announce session on LAN via mDNS (.local)
-        --tls                          Enable HTTPS with ephemeral self-signed certificate
+        --tls                          Enable HTTPS using an ephemeral self-signed cert (rustls)
+        --tls-cert <PATH>              PEM certificate file (requires --tls-key)
+        --tls-key <PATH>               PEM private key file (requires --tls-cert)
         --no-qr                        Suppress terminal QR code rendering
+        --tui                          Launch interactive terminal dashboard (stderr/tty)
     -q, --quiet                        Print only the join URL to stderr
     -v, --verbose                      Enable debug tracing to stderr (never logs secrets)
 ```
+
+On interactive terminals with multiple ranked LAN interfaces bound to `0.0.0.0`, press **`Tab`** to cycle the active QR code interface without dropping connected HTTP/WebSocket sessions.
+
+---
+
+## Verified Performance & Footprint
+
+Measured on the stripped Windows `x86_64` release binary (`lto = "thin"`, `opt-level = "z"`):
+
+| Metric | Requirement | Measured |
+|---|---|---|
+| Stripped release binary size | `<= 15 MiB` (`NFR-4`) | **`4.85 MiB`** |
+| Cold startup to QR (median of 10 runs) | `<= 150 ms` (`NFR-2`) | **`30.8 ms`** (min `26.21 ms`, max `73.86 ms`) |
+| 2 GiB download + 2 GiB `tus` upload RSS | Idle `<= 25 MiB`, Peak `<= 60 MiB` (`NFR-1`) | Idle **`8.04 MiB`**, Peak **`11.42 MiB`** |
+| Loopback throughput | Baseline (`NFR-3`) | Download **`520.4 MiB/s`**, disk-synced `tus` upload **`91.8 MiB/s`** |
+| Embedded Preact SPA bundle (gzipped) | `< 100 KiB` | **`25.31 kB`** (zero external assets) |
 
 ---
 
@@ -92,29 +130,40 @@ OPTIONS:
 ```text
 lanpipe/
 ├── AGENTS.md                 # Architectural invariants, coding standards & verification gates
+├── CHANGELOG.md              # Release history and unreleased changes
 ├── Cargo.toml                # Rust crate manifest (Edition 2024, MSRV 1.88)
 ├── build.rs                  # Verifies web/dist/index.html (respects dev-no-web feature)
 ├── CONTRIBUTING.md           # Contribution workflow & standards
 ├── LICENSE                   # MIT License
 ├── SECURITY.md               # Security policy & threat posture
-├── .github/                  # CI workflows, PR & issue templates
+├── .github/                  # CI & release workflows, PR & issue templates
+│   └── workflows/
+│       ├── ci.yml            # Format, Frontend, MSRV 1.88, Linux/macOS/Windows clippy & test
+│       └── release.yml       # Tag-triggered cross-platform release builds & SHA-256 sums
 ├── docs/                     # Complete design specification (PRD, SRS, Architecture, API, ADRs)
-├── web/                      # Preact + TypeScript + Vite embedded SPA (< 100 KiB gzipped)
+├── web/                      # Preact + TypeScript + Vite embedded SPA (25.31 kB gzipped)
 ├── src/
 │   ├── main.rs               # CLI entrypoint, Tokio runtime, signal & stdio wiring
 │   ├── lib.rs                # Library exports for in-process integration testing
 │   ├── cli.rs                # clap definitions, mode resolution & usage validation
-│   ├── error.rs              # Typed AppError -> HTTP status & JSON error envelope
+│   ├── error.rs              # Typed AppError, JSON envelopes & branded light/dark HTML
 │   ├── state.rs              # Shared AppState & ServerEvent broadcast channel
 │   ├── auth/                 # OsRng token, HMAC cookies, PeerStore, OriginPolicy & middleware
-│   ├── net/                  # LAN interface scoring, stderr QR renderer & diagnostics
-│   ├── transfer/             # Opaque ResourceRegistry, HTTP Range download & streaming ZIP
+│   ├── net/                  # LAN interface scoring, stderr QR, interactive tty & mDNS
+│   ├── transfer/             # ResourceRegistry, Range downloads, streaming ZIP, tus, recv & path_guard
+│   ├── pipe/                 # Bounded ring buffer, stdin reader & non-blocking broadcast hub
+│   ├── proxy/                # Dedicated-port HTTP/WS reverse proxy & upstream health poller
 │   ├── scratchpad/           # Volatile memory-bounded note store
-│   ├── server/               # Axum router, rust-embed assets, WebSocket hub & server lifecycle
+│   ├── server/               # Axum router, rust-embed assets, TLS, WS hub & lifecycle
+│   ├── tui/                  # Optional Ratatui live dashboard on stderr
 │   └── lifecycle/            # TTL/idle watchdogs, signal handling & 5s graceful drain
 └── tests/
     ├── auth_security.rs          # Auth, security headers, Origin, read-only, lifecycle & CLI tests
-    └── m1_files_scratchpad_spa.rs # Range 206/416, streaming ZIP, Scratchpad WS & embedded SPA tests
+    ├── m1_files_scratchpad_spa.rs # Range 206/416, streaming ZIP, Scratchpad WS & embedded SPA tests
+    ├── transfer_tus.rs           # Resumable tus v1.0.0, path_guard, quotas & recv reverse pipe tests
+    ├── pipe_backpressure.rs      # Ring buffer handoff, 500k-line lag recovery & stdin TTL exit tests
+    ├── proxy_hmr.rs              # Multi-port reverse proxy, WS HMR, TLS & health poll tests
+    └── m5_tui_nic_release.rs     # Tab NIC cycling, quiet stdout discipline & --tui fallback tests
 ```
 
 ---
@@ -125,10 +174,10 @@ lanpipe/
 |---|---|---|
 | **M0** | Foundation, CLI parsing, LAN NIC scoring, QR (`stderr`), capability-token → HMAC cookie auth, `Origin`/`--read-only` guards, `/api/session`, graceful lifecycle | **Complete** |
 | **M1** | Embedded Preact/TypeScript SPA (`rust-embed`), Send files with HTTP `Range`, streaming folder ZIPs (`async_zip`), real-time Scratchpad (`/ws`) | **Complete** |
-| **M2** | Resumable `tus` v1.0.0 uploads, strict `path_guard` traversal/symlink defense, upload quotas, `lanpipe recv` reverse pipe | Planned |
-| **M3** | Live CLI Pipe Out (`stdin` bounded ring buffer, non-blocking broadcast lag recovery, XSS-safe ANSI viewer) | Planned |
-| **M4** | Authenticated multi-port localhost reverse proxy (`--proxy`), WebSocket HMR, `--tls` (`rcgen`/`rustls`), `--mdns` | Planned |
-| **M5** | Interactive `Tab` NIC switcher, optional `--tui`, performance/memory benchmarks, cross-platform release packaging | Planned |
+| **M2** | Resumable `tus` v1.0.0 uploads, strict `path_guard` traversal/symlink defense, upload quotas, `lanpipe recv` reverse pipe | **Complete** |
+| **M3** | Live CLI Pipe Out (`stdin` bounded ring buffer, non-blocking broadcast lag recovery, XSS-safe ANSI viewer) | **Complete** |
+| **M4** | Authenticated multi-port localhost reverse proxy (`--proxy`), WebSocket HMR, `--tls` (`rcgen`/`rustls`), `--mdns` | **Complete** |
+| **M5** | Interactive `Tab` NIC switcher, optional `--tui`, performance/memory benchmarks, UI/UX & accessibility polish, release packaging | **Complete** |
 
 Full design specifications live in [`docs/`](docs/README.md) and [`AGENTS.md`](AGENTS.md).
 

@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to `lanpipe` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Foundation & Security (M0):** CLI parsing with `clap`, smart LAN interface ranking (`if-addrs`), `stderr`-only UTF-8 QR rendering (`qr2term`), 256-bit `OsRng` capability tokens exchanged for HMAC-SHA256 `HttpOnly; SameSite=Strict` cookies, `Origin` / `--read-only` guards, `/api/session`, graceful shutdown watchdogs (`--ttl`, `--idle`, `--once`), and strict `stdout`/`stderr` separation.
+- **Embedded SPA, Downloads & Scratchpad (M1):** Zero-external-asset Preact + TypeScript + Vite SPA embedded via `rust-embed` (`.br`/`.gz` + `ETag` `304`), HTTP `Range` (`206`/`416`) file downloads, streaming directory ZIP archives (`async_zip`), and volatile WebSocket Scratchpad with plain-HTTP clipboard fallback.
+- **Resumable Uploads & Reverse Pipe (M2):** Disk-streamed `tus` v1.0.0 chunked uploads (`.lanpipe-staging/` with atomic final rename), strict `path_guard` traversal/symlink-escape defense, conflict policies (`rename`/`overwrite`/`reject`), session quotas (`--max-upload-size`), and single-claim `lanpipe recv` streaming directly to host `stdout`.
+- **Live CLI Pipe Out (M3):** Non-blocking `stdin` reader with bounded ring buffer (`--pipe-buffer-lines`, `--pipe-buffer-mb`), broadcast lag recovery (`pipe_lagged`), late-joiner handoff with zero gaps/duplicates, virtualized XSS-safe ANSI log viewer, regex search, and `.log` export.
+- **Localhost Previews, TLS & mDNS (M4):** Dedicated ephemeral LAN port per `--proxy` target (loopback-only by default, explicit `--allow-non-loopback-proxy` opt-in), `Host` header rewriting, bidirectional WebSocket HMR tunneling, live `proxy_health` polling, ephemeral self-signed `--tls` / custom `--tls-cert` + `--tls-key` (`rcgen`/`rustls`), and `--mdns` `.local` announcement.
+- **Interactive NIC Switcher, Live TUI & Release Benchmarks (M5):** Interactive `Tab` LAN interface cycling without dropping active WebSocket sessions, optional `--tui` Ratatui dashboard on `stderr` with cached QR bounds guard and overflow indicators, `--tui --quiet` conflict validation with non-TTY fallback, live `TUI_ACTIVE` state gating, CRLF-safe raw-mode `stderr` output, and terminal control-character sanitization.
+- **Whole-Codebase UI/UX & Accessibility Polish:** Cohesive warm-alabaster / obsidian-slate + signal-teal design system across both the embedded SPA and server-rendered HTML pages (`error.rs`, `assets.rs`), full WAI-ARIA Tabs semantics with keyboard navigation, skip link, single `<h1>` per view, `role="progressbar"` ARIA, contextual action `aria-label`s, persistent theme toggle with live `prefers-color-scheme` sync, safe-area insets, mobile bottom-tab viewport clearance, drag-leave child-hover guard, and focus restoration across plain-HTTP clipboard copy and manual copy fallback dialogs.
+- **Release Packaging:** Tag-triggered cross-platform release workflow (`.github/workflows/release.yml`) building stripped release archives for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) with `NFR-4` binary size enforcement and `SHA256SUMS.txt`.
+
+### Verified Benchmarks
+- Stripped release binary size: `4.85 MiB` (`NFR-4 <= 15 MiB`)
+- Cold startup to QR (median of 10 runs): `30.8 ms` (`NFR-2 <= 150 ms`)
+- 2 GiB streaming download + 2 GiB `tus` upload RSS: idle `8.04 MiB`, peak `11.42 MiB` (`NFR-1 <= 60 MiB`)
+- Loopback throughput: download `520.4 MiB/s`, disk-synced `tus` upload `91.8 MiB/s`
+- Embedded SPA bundle size: `25.31 kB` gzipped (`< 100 KiB`)
