@@ -17,6 +17,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Whole-Codebase UI/UX & Accessibility Polish:** Cohesive warm-alabaster / obsidian-slate + signal-teal design system across both the embedded SPA and server-rendered HTML pages (`error.rs`, `assets.rs`), full WAI-ARIA Tabs semantics with keyboard navigation, skip link, single `<h1>` per view, `role="progressbar"` ARIA, contextual action `aria-label`s, persistent theme toggle with live `prefers-color-scheme` sync, safe-area insets, mobile bottom-tab viewport clearance, drag-leave child-hover guard, and focus restoration across plain-HTTP clipboard copy and manual copy fallback dialogs.
 - **Release Packaging:** Tag-triggered cross-platform release workflow (`.github/workflows/release.yml`) building stripped release archives for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`) with `NFR-4` binary size enforcement and `SHA256SUMS.txt`.
 
+### Security
+- `tus` `PATCH` body stall timeout (`60 s`, `408 REQUEST_TIMEOUT`) releases transfer permits, write locks, and `--idle` guards held by stalled or malicious peers.
+- Concurrent `/ws` connection cap (`64` per session, `429 TOO_MANY_REQUESTS`).
+- Upload path hardening: rejects C1 controls and Unicode BiDi override/isolate characters, trims pre-dot spaces for Windows reserved names (`CON .txt`), adds `CONIN$`/`CONOUT$`/superscript `COM`/`LPT` names, and rejects `< > " | ? *` on Windows hosts as `400 BAD_PATH`.
+- Fetch Metadata CSRF defense-in-depth: rejects `Sec-Fetch-Site: cross-site` on mutating requests and `/ws` upgrades.
+- Per-IP `/join` failure throttle (`10` failures / `60 s`, branded HTML `429` with `Retry-After`).
+- Received drop-zone files are always served as `application/octet-stream`.
+- Ephemeral TLS private key is zeroized on drop and redacted from `Debug`.
+
+### Changed
+- Split `transfer/tus.rs` into `upload_manager.rs` (session/quota/eviction state with encapsulated accessors) and `conflict.rs` (conflict resolution and rename candidates); split `tui/mod.rs` into `snapshot.rs` and `render.rs`.
+- Extracted `useWorkspaceSession`, `useUploadQueue`, `useTheme`, and `useCountdown` hooks plus `scratchpad`/`tabs` utilities and shared icons from `App.tsx`; cached virtualized log row heights in the Logs view.
+- Deduplicated panic payload extraction across Workspace and Proxy panic handlers.
+- Silenced cargo's `unused_dependencies` warning for `rust-embed` under `--features dev-no-web`.
+- CI: added a `Security Audit` job running `cargo audit` and `npm audit --omit=dev --audit-level=high`.
+
 ### Verified Benchmarks
 - Stripped release binary size: `4.85 MiB` (`NFR-4 <= 15 MiB`)
 - Cold startup to QR (median of 10 runs): `30.8 ms` (`NFR-2 <= 150 ms`)
