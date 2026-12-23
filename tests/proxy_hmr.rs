@@ -727,7 +727,7 @@ async fn custom_tls_cert_and_key_files_load_and_missing_files_fail() {
     let generated =
         generate_ephemeral_self_signed_pem(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], None).expect("gen");
     std::fs::write(&cert_path, &generated.cert_pem).expect("write cert");
-    std::fs::write(&key_path, &generated.key_pem).expect("write key");
+    std::fs::write(&key_path, generated.key_pem.as_slice()).expect("write key");
 
     let cli = Cli::try_parse_from([
         "lanpipe",

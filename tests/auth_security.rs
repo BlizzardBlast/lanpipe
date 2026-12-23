@@ -472,6 +472,10 @@ async fn panic_isolation_returns_500_json_and_keeps_server_alive() {
     assert!(!body_text.contains("simulated handler panic secret"));
     let body_json: Value = serde_json::from_str(&body_text).expect("json 500");
     assert_eq!(body_json["error"]["code"], "INTERNAL_ERROR");
+    assert_eq!(
+        body_json["error"]["message"],
+        "An internal server error occurred."
+    );
 
     // Server must still serve subsequent requests cleanly
     let healthy = client
@@ -755,4 +759,88 @@ fn cli_binary_writes_zero_bytes_to_stdout_and_enforces_exit_codes() {
         );
         assert!(out.stdout.is_empty());
     }
+}
+
+#[tokio::test]
+async fn fetch_metadata_blocks_cross_site_mutations_and_allows_safe_or_same_origin() {
+    let server = TestServer::start(&[], true).await;
+    let client = no_redirect_client();
+    let cookie = join_and_get_cookie(&client, &server, "Windows Chrome/130.0").await;
+
+    // Mutating request with no Origin and Sec-Fetch-Site: cross-site -> 403 FORBIDDEN_ORIGIN
+    let blocked = client
+        .post(format!("{}/api/uploads", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await
+        .expect("cross-site POST");
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let blocked_json: Value = blocked.json().await.expect("json error");
+    assert_eq!(blocked_json["error"]["code"], "FORBIDDEN_ORIGIN");
+
+    // Mutating request with Sec-Fetch-Site: same-origin -> not blocked by Fetch Metadata
+    let same_origin = client
+        .post(format!("{}/api/uploads", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .expect("same-origin POST");
+    assert_ne!(same_origin.status(), StatusCode::FORBIDDEN);
+
+    // Safe GET request with Sec-Fetch-Site: cross-site -> allowed
+    let get_cross = client
+        .get(format!("{}/api/session", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await
+        .expect("cross-site GET");
+    assert_eq!(get_cross.status(), StatusCode::OK);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn join_endpoint_throttles_repeated_invalid_attempts_per_ip() {
+    let server = TestServer::start(&[], true).await;
+    let client = no_redirect_client();
+    let bad_url = format!("{}/join?t=definitely-invalid", server.base_url());
+
+    for attempt in 0..10 {
+        let resp = client.get(&bad_url).send().await.expect("bad join");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt} should return 401"
+        );
+    }
+
+    let throttled = client.get(&bad_url).send().await.expect("throttled join");
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        throttled
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+    let body = throttled.text().await.expect("429 html body");
+    assert!(body.contains("Too many attempts"));
+
+    // Valid token is also blocked while the IP limiter window is active.
+    let valid_url = format!(
+        "{}/join?t={}",
+        server.base_url(),
+        server.state.auth.join_token()
+    );
+    let valid_blocked = client
+        .get(&valid_url)
+        .send()
+        .await
+        .expect("valid join while limited");
+    assert_eq!(valid_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    server.shutdown().await;
 }

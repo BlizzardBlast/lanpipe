@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 use crate::auth::{AuthenticatedPeer, PeerInfo};
+use crate::error::AppError;
 use crate::lifecycle::GRACEFUL_DRAIN_MS;
 use crate::pipe::{PipeBacklog, PipeEvent, PipeHub, SharedPipeFrame};
 use crate::scratchpad::{ScratchItem, ScratchpadError};
@@ -240,9 +241,18 @@ pub async fn ws_upgrade(
     Extension(AuthenticatedPeer(peer)): Extension<AuthenticatedPeer>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&state.ws_permits).try_acquire_owned() else {
+        return AppError::TooManyRequests(
+            "Too many concurrent live connections for this session.".to_owned(),
+        )
+        .into_response();
+    };
     ws.max_message_size(MAX_WS_INBOUND_FRAME_BYTES)
         .max_frame_size(MAX_WS_INBOUND_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_connection(socket, state, peer))
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle_ws_connection(socket, state, peer).await;
+        })
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: PeerInfo) {

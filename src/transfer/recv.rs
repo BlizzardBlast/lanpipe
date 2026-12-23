@@ -115,6 +115,10 @@ pub async fn receive_payload(
     let mut data_stream = body.into_data_stream();
     let mut bytes_written: u64 = 0;
 
+    // Deliberately exempt from the tus body stall timeout: recv is single-claim
+    // (`RecvGate::try_claim`) and holds at most one of 8 permits, so it cannot starve
+    // other transfers. Streaming producers (`slow_cmd | curl -T -`) may legitimately go
+    // idle for long periods, and the session remains bounded by `--ttl` and host Ctrl+C.
     while let Some(chunk_res) = data_stream.next().await {
         let chunk = match chunk_res {
             Ok(bytes) => bytes,

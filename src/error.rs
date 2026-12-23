@@ -1,3 +1,5 @@
+use std::any::Any;
+
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -58,6 +60,12 @@ pub enum AppError {
     #[error("{0}")]
     InsufficientStorage(String),
 
+    #[error("{0}")]
+    RequestTimeout(String),
+
+    #[error("{0}")]
+    TooManyRequests(String),
+
     #[error("internal server error")]
     Internal(String),
 }
@@ -76,6 +84,8 @@ impl AppError {
             Self::QuotaExceeded(_) | Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::InsufficientStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
+            Self::RequestTimeout(_) => StatusCode::REQUEST_TIMEOUT,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -96,6 +106,8 @@ impl AppError {
             Self::PreconditionFailed(_) => "PRECONDITION_FAILED",
             Self::UnsupportedMediaType(_) => "UNSUPPORTED_MEDIA_TYPE",
             Self::InsufficientStorage(_) => "INSUFFICIENT_STORAGE",
+            Self::RequestTimeout(_) => "REQUEST_TIMEOUT",
+            Self::TooManyRequests(_) => "TOO_MANY_REQUESTS",
             Self::Internal(_) => "INTERNAL_ERROR",
         }
     }
@@ -116,7 +128,9 @@ impl AppError {
             | Self::OffsetMismatch(msg)
             | Self::PreconditionFailed(msg)
             | Self::UnsupportedMediaType(msg)
-            | Self::InsufficientStorage(msg) => msg.as_str(),
+            | Self::InsufficientStorage(msg)
+            | Self::RequestTimeout(msg)
+            | Self::TooManyRequests(msg) => msg.as_str(),
         }
     }
 }
@@ -171,6 +185,16 @@ pub(crate) fn render_branded_html_page(title: &str, heading: &str, body_html: &s
     )
 }
 
+pub(crate) fn panic_payload_detail(err: &(dyn Any + Send)) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
 pub fn unauthorized_html_response(message: &str) -> Response {
     let body_html = format!("<p>{}</p>", escape_html(message));
     let html = render_branded_html_page("lanpipe — Unauthorized", "Unauthorized", &body_html);
@@ -182,6 +206,24 @@ pub fn unauthorized_html_response(message: &str) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub fn too_many_requests_html_response(message: &str) -> Response {
+    let body_html = format!("<p>{}</p>", escape_html(message));
+    let html = render_branded_html_page(
+        "lanpipe — Too Many Attempts",
+        "Too many attempts",
+        &body_html,
+    );
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, html).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
     response
 }
 

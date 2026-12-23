@@ -1296,3 +1296,139 @@ fn create_file_symlink(target: &Path, link: &Path) -> bool {
         std::os::windows::fs::symlink_file(target, link).is_ok()
     }
 }
+
+#[tokio::test]
+async fn tus_stalled_patch_body_times_out_with_408_and_releases_permits() {
+    let drop_dir = tempfile::tempdir().expect("tempdir");
+    let cli = Cli::try_parse_from([
+        "lanpipe",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--drop",
+        drop_dir.path().to_str().unwrap(),
+    ])
+    .expect("parse cli");
+    let mut cfg = cli.resolve_config(true).expect("resolve cfg");
+    cfg.body_read_timeout = Duration::from_millis(400);
+    let state = AppState::new(cfg).expect("app state");
+    let (listener, _) = bind_tcp_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).expect("bind");
+    let router = build_router(Arc::clone(&state));
+    let (addr, handle) =
+        spawn_workspace_server(listener, router, Arc::clone(&state)).expect("spawn");
+    let server = TestServer {
+        addr,
+        state,
+        handle,
+    };
+
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "Android Chrome/130.0").await;
+
+    let payload = vec![0x42u8; 1000];
+    let create = tus_create_upload(
+        &client,
+        &server,
+        &cookie,
+        payload.len() as u64,
+        &meta_filename_and_rel("stalled.bin", None),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let location = create
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // Open raw TCP stream, declare Content-Length: 1000, send zero body bytes.
+    let mut tcp = TcpStream::connect(server.addr)
+        .await
+        .expect("connect raw tcp");
+    let req_head = format!(
+        "PATCH {location} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Cookie: {cookie}\r\n\
+         Tus-Resumable: 1.0.0\r\n\
+         Content-Type: application/offset+octet-stream\r\n\
+         Upload-Offset: 0\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        server.addr,
+        payload.len()
+    );
+    tcp.write_all(req_head.as_bytes()).await.unwrap();
+    tcp.flush().await.unwrap();
+
+    let mut resp_buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut tcp, &mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp_buf.extend_from_slice(&tmp[..n]);
+                    if resp_buf.windows(2).any(|w| w == b"\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    assert!(read_res.is_ok(), "server did not time out stalled PATCH");
+    let resp_text = String::from_utf8_lossy(&resp_buf);
+    let first_line = resp_text.lines().next().unwrap_or("");
+    assert!(
+        first_line.contains("408"),
+        "expected HTTP 408 status line, got {first_line:?}"
+    );
+    drop(tcp);
+
+    // Wait briefly for handler cleanup to drop permit & write lock.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        server.state.transfer_permits.available_permits(),
+        lanpipe::state::MAX_CONCURRENT_TRANSFERS
+    );
+
+    let head = client
+        .head(format!("{}{location}", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Tus-Resumable", "1.0.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()
+            .get("Upload-Offset")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    // Follow-up full PATCH must succeed and finalize cleanly.
+    let patch = client
+        .patch(format!("{}{location}", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Tus-Resumable", "1.0.0")
+        .header(CONTENT_TYPE, "application/offset+octet-stream")
+        .header("Upload-Offset", "0")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        tokio::fs::read(drop_dir.path().join("stalled.bin"))
+            .await
+            .unwrap(),
+        payload
+    );
+
+    server.shutdown().await;
+}

@@ -22,7 +22,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use crate::auth::middleware::{require_proxy_auth_middleware, validate_origin_middleware};
 use crate::auth::{AuthMiddlewareState, COOKIE_NAME, OriginPolicy};
 use crate::cli::ProxySpec;
-use crate::error::AppError;
+use crate::error::{AppError, panic_payload_detail};
 use crate::server::{HTTP_HEADER_READ_TIMEOUT, bind_tcp_listener};
 use crate::state::{AppState, ProxyStatus, ServerEvent};
 
@@ -141,13 +141,7 @@ async fn rewrite_proxy_headers_middleware(
 }
 
 fn handle_proxy_panic(err: Box<dyn Any + Send + 'static>) -> Response {
-    let detail = if let Some(s) = err.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = err.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_owned()
-    };
+    let detail = panic_payload_detail(err.as_ref());
 
     let mut response =
         AppError::Internal(format!("proxy handler panicked: {detail}")).into_response();
@@ -160,6 +154,9 @@ fn handle_proxy_panic(err: Box<dyn Any + Send + 'static>) -> Response {
 
 /// Builds an authenticated HTTP + WebSocket reverse-proxy router for a single `--proxy`
 /// target (`FR-6.1`, `FR-6.2`, `SEC-5`).
+///
+/// Note: `--read-only` intentionally does not apply to proxied apps; the upstream dev server
+/// owns its own mutation semantics.
 pub fn build_proxy_router(spec: &ProxySpec, state: Arc<AppState>) -> Router {
     let upstream_url = format_upstream_base_url(spec);
     let host_header_str = format_upstream_host_header(spec);

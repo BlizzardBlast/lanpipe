@@ -13,6 +13,8 @@ use time::OffsetDateTime;
 pub const DEFAULT_MAX_UPLOAD_CAP_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 /// Maximum scratchpad item size in bytes (64 KiB).
 pub const MAX_SCRATCHPAD_ITEM_BYTES: usize = 64 * 1024;
+/// Default idle timeout while awaiting the next body chunk on a streaming `tus` `PATCH`.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -85,6 +87,7 @@ pub struct SessionConfig {
     pub once: bool,
     pub on_conflict: ConflictPolicy,
     pub max_upload_bytes: u64,
+    pub body_read_timeout: Duration,
     pub pipe_buffer_lines: usize,
     pub pipe_buffer_bytes: usize,
     pub bind_ip: IpAddr,
@@ -375,6 +378,7 @@ impl Cli {
             once: self.once,
             on_conflict: self.on_conflict,
             max_upload_bytes,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             pipe_buffer_lines: self.pipe_buffer_lines,
             pipe_buffer_bytes: self.pipe_buffer_mb.saturating_mul(1024 * 1024),
             bind_ip: self.bind,

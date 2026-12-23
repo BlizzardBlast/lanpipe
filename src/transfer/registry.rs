@@ -154,10 +154,8 @@ impl ResourceRegistry {
         size: u64,
         max_entries: usize,
     ) -> io::Result<String> {
-        let mime = mime_guess::from_path(&canonical_path)
-            .first_or_octet_stream()
-            .essence_str()
-            .to_owned();
+        // Received uploads are untrusted bytes; force octet-stream instead of MIME guessing.
+        let mime = "application/octet-stream".to_owned();
         let mut received = self.received.write();
         let id = generate_unique_id("d_", |candidate| {
             self.by_id.contains_key(candidate) || received.entries.contains_key(candidate)

@@ -51,9 +51,15 @@ pub fn sanitize_relative_path(raw: &str) -> Result<SanitizedRelPath, AppError> {
     }
 
     for ch in raw.chars() {
-        if ch == '\0' || matches!(ch, '\u{0000}'..='\u{001F}' | '\u{007F}') {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
             return Err(AppError::BadPath(
-                "Upload path contains invalid control characters.".to_owned(),
+                "Upload path contains invalid control or bidirectional formatting characters."
+                    .to_owned(),
             ));
         }
     }
@@ -130,6 +136,15 @@ fn validate_segment(segment: &str) -> Result<(), AppError> {
             "Colons are not allowed in upload path segments on Windows.".to_owned(),
         ));
     }
+    #[cfg(windows)]
+    if segment
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err(AppError::BadPath(
+            "Characters < > \" | ? * are not allowed in upload filenames on Windows.".to_owned(),
+        ));
+    }
     if segment.ends_with(' ') || segment.ends_with('.') {
         return Err(AppError::BadPath(
             "Path segments must not end with spaces or dots.".to_owned(),
@@ -145,11 +160,17 @@ fn validate_segment(segment: &str) -> Result<(), AppError> {
 }
 
 fn is_windows_reserved_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
             | "PRN"
             | "AUX"
             | "NUL"
@@ -162,6 +183,9 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -171,6 +195,9 @@ fn is_windows_reserved_name(segment: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
     )
 }
 
@@ -321,6 +348,14 @@ mod tests {
             "com9.bin",
             "LPT1",
             "lpt9.txt",
+            "CON .txt",
+            "CONIN$",
+            "CONOUT$",
+            "COM¹.txt",
+            "LPT³",
+            "photo\u{202e}gnp.exe",
+            "a\u{0085}b.txt",
+            "dir/rtl\u{2066}name.txt",
             "trailing-dot.",
             "trailing-space ",
             "sub./file.txt",
@@ -330,6 +365,17 @@ mod tests {
             assert!(
                 sanitize_relative_path(case).is_err(),
                 "expected rejection for path: {case:?}"
+            );
+        }
+
+        // ZWJ emoji sequences must remain accepted.
+        assert!(sanitize_relative_path("👨\u{200d}👩\u{200d}👧.png").is_ok());
+
+        #[cfg(windows)]
+        for win_bad in ["a?b.txt", "x<y", "a>b", "a\"b", "a|b", "a*b"] {
+            assert!(
+                sanitize_relative_path(win_bad).is_err(),
+                "expected Windows rejection for path: {win_bad:?}"
             );
         }
 

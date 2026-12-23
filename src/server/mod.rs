@@ -26,7 +26,7 @@ use crate::auth::middleware::{
     security_headers_middleware, validate_origin_middleware,
 };
 use crate::auth::{AuthMiddlewareState, OriginPolicy, ReadOnlyGuard};
-use crate::error::AppError;
+use crate::error::{AppError, panic_payload_detail};
 use crate::lifecycle::ShutdownReason;
 use crate::state::AppState;
 use crate::transfer::{recv, tus};
@@ -112,13 +112,7 @@ pub fn apply_global_layers(router: Router) -> Router {
 }
 
 fn handle_panic(err: Box<dyn Any + Send + 'static>) -> Response {
-    let detail = if let Some(s) = err.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = err.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_owned()
-    };
+    let detail = panic_payload_detail(err.as_ref());
 
     let mut response = AppError::Internal(format!("handler panicked: {detail}")).into_response();
     apply_security_headers(response.headers_mut());
@@ -164,7 +158,11 @@ pub fn spawn_workspace_server_with_tls(
                 .http_builder()
                 .http1()
                 .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
-            tokio::spawn(async move { server.serve(router.into_make_service()).await })
+            tokio::spawn(async move {
+                server
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+            })
         }
         None => {
             let mut server = axum_server::from_tcp(listener)?
@@ -174,7 +172,11 @@ pub fn spawn_workspace_server_with_tls(
                 .http_builder()
                 .http1()
                 .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
-            tokio::spawn(async move { server.serve(router.into_make_service()).await })
+            tokio::spawn(async move {
+                server
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+            })
         }
     };
 

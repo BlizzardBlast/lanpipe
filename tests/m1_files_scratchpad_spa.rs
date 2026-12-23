@@ -709,3 +709,37 @@ async fn embedded_spa_serves_br_gz_etag_304_and_zero_external_assets() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_upgrade_rejects_with_429_when_connection_cap_is_exhausted() {
+    let server = TestServer::start(&[]).await;
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "Windows Chrome/130.0").await;
+
+    let permits = server
+        .state
+        .ws_permits
+        .clone()
+        .try_acquire_many_owned(lanpipe::state::MAX_CONCURRENT_WS_CONNECTIONS as u32)
+        .expect("drain all ws permits");
+
+    let mut req = server.ws_url().into_client_request().unwrap();
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    let err = tokio_tungstenite::connect_async(req)
+        .await
+        .expect_err("ws upgrade must be rejected when cap reached");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+        other => panic!("expected HTTP 429 error, got {other:?}"),
+    }
+
+    drop(permits);
+
+    let mut ws = connect_ws(&server, &cookie, None).await;
+    assert_eq!(next_ws_json(&mut ws).await["type"], "hello");
+    let _ = ws.close(None).await;
+
+    server.shutdown().await;
+}
