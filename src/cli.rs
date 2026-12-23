@@ -432,8 +432,8 @@ pub fn parse_human_duration(raw: &str) -> Result<Duration, String> {
             ));
         }
 
-        let unit = &after_digits[..unit_end];
-        let part = match unit {
+        let unit_lower = after_digits[..unit_end].to_ascii_lowercase();
+        let part = match unit_lower.as_str() {
             "ns" | "nsec" | "nsecs" => Duration::from_nanos(value),
             "us" | "µs" | "usec" | "usecs" => Duration::from_micros(value),
             "ms" | "msec" | "msecs" => Duration::from_millis(value),
@@ -744,6 +744,14 @@ mod tests {
         assert_eq!(
             parse_human_duration("500µs").unwrap(),
             Duration::from_micros(500)
+        );
+        assert_eq!(
+            parse_human_duration("15M").unwrap(),
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(
+            parse_human_duration("2H").unwrap(),
+            Duration::from_secs(2 * 3_600)
         );
         assert_eq!(parse_human_duration("0s").unwrap(), Duration::ZERO);
 

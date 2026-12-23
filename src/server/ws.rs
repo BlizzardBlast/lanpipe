@@ -289,31 +289,37 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
     let mut events_rx = state.events.subscribe();
     let (pipe_backlog, mut pipe_ws) = PipeWsState::init(state.pipe.as_ref());
 
+    let sync_timeout = state.config.body_read_timeout;
     let mut synced_ids: HashSet<String> = HashSet::new();
     if let Some(ref pad) = state.scratchpad {
         let items = pad.snapshot();
         synced_ids.extend(items.iter().map(|i| i.id.clone()));
-        if send_json(&mut sender, &DirectServerMessage::ScratchpadSync { items })
-            .await
-            .is_err()
-        {
+        let send_res = tokio::time::timeout(
+            sync_timeout,
+            send_json(&mut sender, &DirectServerMessage::ScratchpadSync { items }),
+        )
+        .await;
+        if !matches!(send_res, Ok(Ok(()))) {
             return;
         }
     }
 
-    if let Some(backlog) = pipe_backlog
-        && send_json(
-            &mut sender,
-            &DirectServerMessage::PipeBacklog {
-                frames: backlog.frames,
-                last_seq: backlog.last_seq,
-                eof: backlog.eof,
-            },
+    if let Some(backlog) = pipe_backlog {
+        let send_res = tokio::time::timeout(
+            sync_timeout,
+            send_json(
+                &mut sender,
+                &DirectServerMessage::PipeBacklog {
+                    frames: backlog.frames,
+                    last_seq: backlog.last_seq,
+                    eof: backlog.eof,
+                },
+            ),
         )
-        .await
-        .is_err()
-    {
-        return;
+        .await;
+        if !matches!(send_res, Ok(Ok(()))) {
+            return;
+        }
     }
     drop(sync_permit);
 
