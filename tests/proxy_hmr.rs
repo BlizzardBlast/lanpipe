@@ -727,7 +727,7 @@ async fn custom_tls_cert_and_key_files_load_and_missing_files_fail() {
     let generated =
         generate_ephemeral_self_signed_pem(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], None).expect("gen");
     std::fs::write(&cert_path, &generated.cert_pem).expect("write cert");
-    std::fs::write(&key_path, &generated.key_pem).expect("write key");
+    std::fs::write(&key_path, generated.key_pem.as_slice()).expect("write key");
 
     let cli = Cli::try_parse_from([
         "lanpipe",
@@ -836,5 +836,77 @@ async fn multiple_offline_proxies_probe_concurrently_and_populate_session_manife
         );
     }
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cross_port_origin_between_proxy_and_workspace_is_rejected() {
+    let upstream = MockUpstream::start_ephemeral().await;
+    let proxy_arg = format!("app={}", upstream.port);
+    let harness = TestProxyHarness::start(&["--proxy", &proxy_arg]).await;
+    let client = no_redirect_client(false);
+    let (cookie_pair, _) = join_cookie_and_set_cookie_header(&client, &harness).await;
+
+    let workspace_origin = harness.workspace_url();
+    let proxy_origin = harness.proxy_url();
+
+    // Workspace API rejects Origin pointing at proxy port.
+    let ws_api_bad = client
+        .get(format!("{}/api/files", harness.workspace_url()))
+        .header(COOKIE, &cookie_pair)
+        .header(ORIGIN, &proxy_origin)
+        .send()
+        .await
+        .expect("workspace api with proxy origin");
+    assert_eq!(ws_api_bad.status(), StatusCode::FORBIDDEN);
+
+    // Workspace /ws rejects CSWSH Origin pointing at proxy port.
+    let mut bad_ws_req = harness.ws_workspace_url().into_client_request().unwrap();
+    bad_ws_req
+        .headers_mut()
+        .insert("Cookie", cookie_pair.parse().unwrap());
+    bad_ws_req
+        .headers_mut()
+        .insert("Origin", proxy_origin.parse().unwrap());
+    let ws_err = tokio_tungstenite::connect_async(bad_ws_req)
+        .await
+        .expect_err("workspace ws must reject proxy origin");
+    match ws_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    // Proxy rejects Origin pointing at workspace port.
+    let proxy_bad = client
+        .get(format!("{}/", harness.proxy_url()))
+        .header(COOKIE, &cookie_pair)
+        .header(ORIGIN, &workspace_origin)
+        .send()
+        .await
+        .expect("proxy with workspace origin");
+    assert_eq!(proxy_bad.status(), StatusCode::FORBIDDEN);
+
+    // Same-port origins remain allowed on both listeners.
+    let ws_api_ok = client
+        .get(format!("{}/api/files", harness.workspace_url()))
+        .header(COOKIE, &cookie_pair)
+        .header(ORIGIN, &workspace_origin)
+        .send()
+        .await
+        .expect("workspace api with own origin");
+    assert_eq!(ws_api_ok.status(), StatusCode::OK);
+
+    let proxy_ok = client
+        .get(format!("{}/", harness.proxy_url()))
+        .header(COOKIE, &cookie_pair)
+        .header(ORIGIN, &proxy_origin)
+        .send()
+        .await
+        .expect("proxy with own origin");
+    assert_eq!(proxy_ok.status(), StatusCode::OK);
+
+    upstream.handle.shutdown();
     harness.shutdown().await;
 }

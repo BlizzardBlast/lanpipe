@@ -1,6 +1,7 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::auth::AuthenticatedPeer;
 use crate::cli::{Capabilities, ConflictPolicy, MAX_SCRATCHPAD_ITEM_BYTES, PrimaryTab};
-use crate::error::{AppError, unauthorized_html_response};
+use crate::error::{AppError, too_many_requests_html_response, unauthorized_html_response};
 use crate::state::{AppState, ProxyStatus};
 use crate::transfer::download::serve_file;
 use crate::transfer::zip_stream::serve_directory_zip;
@@ -57,24 +58,46 @@ pub async fn healthz() -> Response {
     json_ok(&HealthResponse { status: "ok" })
 }
 
-pub async fn join(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<JoinQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(token) = query.t.as_deref() else {
+pub async fn join(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    if let Some(ip) = peer_ip
+        && state.join_limiter.is_blocked(ip)
+    {
+        return too_many_requests_html_response(
+            "Too many invalid join attempts. Wait a minute, then scan the QR code again.",
+        );
+    }
+
+    let query = Query::<JoinQuery>::try_from_uri(request.uri()).ok();
+    let Some(token) = query.as_ref().and_then(|q| q.0.t.as_deref()) else {
+        if let Some(ip) = peer_ip {
+            state.join_limiter.record_failure(ip);
+        }
         return unauthorized_html_response(
             "Invalid or expired join link. Scan the QR code shown in the host terminal.",
         );
     };
 
     if !state.auth.verify_capability_token(token) {
+        if let Some(ip) = peer_ip {
+            state.join_limiter.record_failure(ip);
+        }
         return unauthorized_html_response(
             "Invalid or expired join link. Scan the QR code shown in the host terminal.",
         );
     }
 
-    let (peer, set_cookie) = state.auth.join_or_refresh_peer(&headers, state.config.tls);
+    if let Some(ip) = peer_ip {
+        state.join_limiter.clear(ip);
+    }
+
+    let (peer, set_cookie) = state
+        .auth
+        .join_or_refresh_peer(request.headers(), state.config.tls);
     state.lifecycle.touch_activity();
 
     tracing::info!(
@@ -157,8 +180,8 @@ pub async fn download_file(
     };
 
     match entry.kind {
-        ResourceKind::File => serve_file(&state, entry, &method, &headers).await,
-        ResourceKind::Directory => serve_directory_zip(&state, entry, &method).await,
+        ResourceKind::File => serve_file(&state, &entry, &method, &headers).await,
+        ResourceKind::Directory => serve_directory_zip(&state, &entry, &method).await,
     }
 }
 

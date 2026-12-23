@@ -17,9 +17,10 @@
     }
   }
   ```
-* **Standard Error Codes:** `UNAUTHORIZED`, `FORBIDDEN_READ_ONLY`, `FORBIDDEN_ORIGIN`, `NOT_FOUND`, `BAD_PATH`, `CONFLICT_POLICY_REJECT`, `RECV_ALREADY_CLAIMED`, `QUOTA_EXCEEDED`, `PAYLOAD_TOO_LARGE`, `OFFSET_MISMATCH`, `INTERNAL_ERROR`.
+* **Standard Error Codes:** `UNAUTHORIZED`, `FORBIDDEN_READ_ONLY`, `FORBIDDEN_ORIGIN`, `NOT_FOUND`, `BAD_PATH`, `CONFLICT_POLICY_REJECT`, `RECV_ALREADY_CLAIMED`, `QUOTA_EXCEEDED`, `PAYLOAD_TOO_LARGE`, `OFFSET_MISMATCH`, `REQUEST_TIMEOUT` (`408`, stalled `tus` `PATCH` body with no bytes for `60 s`; clients re-`HEAD` and resume), `TOO_MANY_REQUESTS` (`429`, `/ws` concurrent connection cap of `64` per session, or `/join` throttle), `INTERNAL_ERROR` (generic message only; panic and I/O details are logged to host `stderr`, never returned).
+  * **Fetch Metadata (CSRF defense-in-depth):** Mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) and `/ws` upgrades carrying `Sec-Fetch-Site: cross-site` are rejected with `403 FORBIDDEN_ORIGIN` on both Workspace and Proxy listeners. `same-origin`, `same-site`, `none`, and absent headers (CLI clients) are allowed; `Origin`, when present, is still validated against the exact allowlist.
 * **Session Cookie:** `lanpipe_sid=<peer_id>.<issued_unix>.<hmac_sha256_b64url>`
-  * Attributes: `HttpOnly; SameSite=Strict; Path=/` (+ `Secure` when `--tls` is active).
+  * Attributes: `HttpOnly; SameSite=Lax; Path=/` (+ `Secure` when `--tls` is active).
   * Scope: Host-only (no `Domain` attribute), which RFC 6265 shares automatically across all ports on the same host IP (enabling seamless Workspace + Proxy auth).
 
 ---
@@ -27,6 +28,7 @@
 ## 2. Authentication & Session Endpoints
 
 ### `GET /join?t=<CAPABILITY_TOKEN>`
+* **Throttling:** After `10` missing/invalid tokens from the same client IP within `60 s`, `/join` returns a branded HTML `429 Too Many Requests` with `Retry-After: 60` and `Cache-Control: no-store` (even for valid tokens) until the window expires. A successful join clears the counter. At most `4096` client IPs are tracked.
 * **Auth:** Public (validated via query parameter `t`).
 * **Behavior:**
   1. Constant-time compare `t` against `AppState.auth.session_secret_b64url`.
@@ -123,7 +125,7 @@
   * Returns `200 OK` (full) or `206 Partial Content` (range) or `416 Range Not Satisfiable` with `Content-Range: bytes */<total>`.
   * Headers:
     * `Accept-Ranges: bytes`
-    * `Content-Type: <detected MIME or application/octet-stream>`
+    * `Content-Type: <detected MIME or application/octet-stream>` (received drop-zone files with `d_` IDs are always served as `application/octet-stream`)
     * `Content-Disposition: attachment; filename="<ascii-safe>"; filename*=UTF-8''<rfc5987-encoded>`
     * `X-Content-Type-Options: nosniff`
 * **When `kind == "directory"`:**

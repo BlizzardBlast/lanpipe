@@ -136,6 +136,25 @@ pub async fn validate_origin_middleware(
         }
     }
 
+    let is_ws_upgrade = request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+
+    if (is_mutating_method(request.method()) || is_ws_upgrade)
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return AppError::ForbiddenOrigin(
+            "Cross-site request blocked by Fetch Metadata policy.".to_owned(),
+        )
+        .into_response();
+    }
+
     next.run(request).await
 }
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 use crate::auth::{AuthenticatedPeer, PeerInfo};
+use crate::error::AppError;
 use crate::lifecycle::GRACEFUL_DRAIN_MS;
 use crate::pipe::{PipeBacklog, PipeEvent, PipeHub, SharedPipeFrame};
 use crate::scratchpad::{ScratchItem, ScratchpadError};
@@ -240,15 +241,21 @@ pub async fn ws_upgrade(
     Extension(AuthenticatedPeer(peer)): Extension<AuthenticatedPeer>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&state.ws_permits).try_acquire_owned() else {
+        return AppError::TooManyRequests(
+            "Too many concurrent live connections for this session.".to_owned(),
+        )
+        .into_response();
+    };
     ws.max_message_size(MAX_WS_INBOUND_FRAME_BYTES)
         .max_frame_size(MAX_WS_INBOUND_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_connection(socket, state, peer))
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle_ws_connection(socket, state, peer).await;
+        })
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: PeerInfo) {
-    // Subscribe BEFORE snapshotting so no live events are missed between sync and stream.
-    let mut events_rx = state.events.subscribe();
-    let (pipe_backlog, mut pipe_ws) = PipeWsState::init(state.pipe.as_ref());
     let cancel = state.lifecycle.cancel_token();
     let (mut sender, mut receiver) = socket.split();
 
@@ -269,32 +276,52 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
         return;
     }
 
+    // Bound concurrent initial backlog/scratchpad serialization to avoid RSS spikes (`F-3`).
+    let sync_permit = tokio::select! {
+        () = cancel.cancelled() => return,
+        res = state.ws_sync_permits.acquire() => match res {
+            Ok(permit) => permit,
+            Err(_) => return,
+        }
+    };
+
+    // Subscribe BEFORE snapshotting so no live events are missed between sync and stream.
+    let mut events_rx = state.events.subscribe();
+    let (pipe_backlog, mut pipe_ws) = PipeWsState::init(state.pipe.as_ref());
+
+    let sync_timeout = state.config.body_read_timeout;
     let mut synced_ids: HashSet<String> = HashSet::new();
     if let Some(ref pad) = state.scratchpad {
         let items = pad.snapshot();
         synced_ids.extend(items.iter().map(|i| i.id.clone()));
-        if send_json(&mut sender, &DirectServerMessage::ScratchpadSync { items })
-            .await
-            .is_err()
-        {
+        let send_res = tokio::time::timeout(
+            sync_timeout,
+            send_json(&mut sender, &DirectServerMessage::ScratchpadSync { items }),
+        )
+        .await;
+        if !matches!(send_res, Ok(Ok(()))) {
             return;
         }
     }
 
-    if let Some(backlog) = pipe_backlog
-        && send_json(
-            &mut sender,
-            &DirectServerMessage::PipeBacklog {
-                frames: backlog.frames,
-                last_seq: backlog.last_seq,
-                eof: backlog.eof,
-            },
+    if let Some(backlog) = pipe_backlog {
+        let send_res = tokio::time::timeout(
+            sync_timeout,
+            send_json(
+                &mut sender,
+                &DirectServerMessage::PipeBacklog {
+                    frames: backlog.frames,
+                    last_seq: backlog.last_seq,
+                    eof: backlog.eof,
+                },
+            ),
         )
-        .await
-        .is_err()
-    {
-        return;
+        .await;
+        if !matches!(send_res, Ok(Ok(()))) {
+            return;
+        }
     }
+    drop(sync_permit);
 
     loop {
         tokio::select! {

@@ -42,8 +42,7 @@ export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
 }
 
 export type TextSegment =
-  | { kind: "text"; value: string }
-  | { kind: "link"; value: string; href: string };
+  { kind: "text"; value: string } | { kind: "link"; value: string; href: string };
 
 const HTTP_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
 const TRAILING_PUNCT_RE = /[.,;:!?)]+$/;

@@ -2,12 +2,17 @@ use axum::http::{HeaderMap, header};
 
 pub const COOKIE_NAME: &str = "lanpipe_sid";
 
+/// Formats the host-only `lanpipe_sid` `Set-Cookie` header.
+///
+/// Uses `SameSite=Lax` so Chromium/Android Camera (`android-app://` initiator) sends the newly
+/// issued cookie across the `303 See Other -> /` redirect on QR scan, while still blocking
+/// cross-site `POST`/`PATCH`/`DELETE`/`fetch`/WebSocket requests alongside `OriginPolicy` (`SEC-4`).
 #[must_use]
 pub fn format_set_cookie(cookie_value: &str, tls: bool) -> String {
     if tls {
-        format!("{COOKIE_NAME}={cookie_value}; HttpOnly; SameSite=Strict; Path=/; Secure")
+        format!("{COOKIE_NAME}={cookie_value}; HttpOnly; SameSite=Lax; Path=/; Secure")
     } else {
-        format!("{COOKIE_NAME}={cookie_value}; HttpOnly; SameSite=Strict; Path=/")
+        format!("{COOKIE_NAME}={cookie_value}; HttpOnly; SameSite=Lax; Path=/")
     }
 }
 
@@ -49,7 +54,7 @@ mod tests {
         let plain = format_set_cookie("abc.123.sig", false);
         assert!(plain.starts_with("lanpipe_sid=abc.123.sig;"));
         assert!(plain.contains("HttpOnly"));
-        assert!(plain.contains("SameSite=Strict"));
+        assert!(plain.contains("SameSite=Lax"));
         assert!(plain.contains("Path=/"));
         assert!(!plain.contains("Domain="));
         assert!(!plain.contains("Secure"));

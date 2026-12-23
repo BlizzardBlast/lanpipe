@@ -13,6 +13,8 @@ use time::OffsetDateTime;
 pub const DEFAULT_MAX_UPLOAD_CAP_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 /// Maximum scratchpad item size in bytes (64 KiB).
 pub const MAX_SCRATCHPAD_ITEM_BYTES: usize = 64 * 1024;
+/// Default idle timeout while awaiting the next body chunk on a streaming `tus` `PATCH`.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -85,6 +87,7 @@ pub struct SessionConfig {
     pub once: bool,
     pub on_conflict: ConflictPolicy,
     pub max_upload_bytes: u64,
+    pub body_read_timeout: Duration,
     pub pipe_buffer_lines: usize,
     pub pipe_buffer_bytes: usize,
     pub bind_ip: IpAddr,
@@ -144,12 +147,12 @@ pub struct Cli {
     pub read_only: bool,
 
     /// Auto-shutdown after wall-clock duration (e.g., 15m, 2h)
-    #[arg(long = "ttl", value_name = "DURATION", global = true)]
-    pub ttl: Option<humantime::Duration>,
+    #[arg(long = "ttl", value_name = "DURATION", value_parser = parse_human_duration, global = true)]
+    pub ttl: Option<Duration>,
 
     /// Auto-shutdown after inactivity duration (e.g., 10m)
-    #[arg(long = "idle", value_name = "DURATION", global = true)]
-    pub idle: Option<humantime::Duration>,
+    #[arg(long = "idle", value_name = "DURATION", value_parser = parse_human_duration, global = true)]
+    pub idle: Option<Duration>,
 
     /// Auto-shutdown after first completed download or upload
     #[arg(long = "once")]
@@ -272,7 +275,7 @@ impl Cli {
         }
 
         if let Some(ttl) = self.ttl
-            && Duration::from(ttl).is_zero()
+            && ttl.is_zero()
         {
             return Err(CliValidationError::InvalidUsage(
                 "--ttl must be greater than 0".to_owned(),
@@ -280,7 +283,7 @@ impl Cli {
         }
 
         if let Some(idle) = self.idle
-            && Duration::from(idle).is_zero()
+            && idle.is_zero()
         {
             return Err(CliValidationError::InvalidUsage(
                 "--idle must be greater than 0".to_owned(),
@@ -347,13 +350,13 @@ impl Cli {
             ));
         }
 
-        let ttl = self.ttl.map(Duration::from);
+        let ttl = self.ttl;
         let expires_at = ttl.and_then(|dur| {
             time::Duration::try_from(dur)
                 .ok()
                 .map(|td| OffsetDateTime::now_utc() + td)
         });
-        let idle = self.idle.map(Duration::from);
+        let idle = self.idle;
 
         let max_upload_bytes = compute_max_upload_bytes(
             self.max_upload_size.map(|s| s.as_u64()),
@@ -375,6 +378,7 @@ impl Cli {
             once: self.once,
             on_conflict: self.on_conflict,
             max_upload_bytes,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             pipe_buffer_lines: self.pipe_buffer_lines,
             pipe_buffer_bytes: self.pipe_buffer_mb.saturating_mul(1024 * 1024),
             bind_ip: self.bind,
@@ -389,6 +393,81 @@ impl Cli {
             verbose: self.verbose,
         })
     }
+}
+
+/// Parses human-friendly durations such as `150ms`, `30s`, `15m`, `2h`, `1d`, or `1h 30m 5s`.
+pub fn parse_human_duration(raw: &str) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("duration must not be empty".to_owned());
+    }
+
+    let mut total = Duration::ZERO;
+    let mut rest = trimmed;
+    let mut parsed_any = false;
+
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+
+        let digit_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digit_end == 0 {
+            return Err(format!("invalid duration '{raw}': expected number"));
+        }
+
+        let value: u64 = rest[..digit_end]
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}': value overflows u64"))?;
+        let after_digits = rest[digit_end..].trim_start();
+        let unit_end = after_digits
+            .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+            .unwrap_or(after_digits.len());
+        if unit_end == 0 {
+            return Err(format!(
+                "invalid duration '{raw}': missing unit (use ns, us, ms, s, m, h, or d)"
+            ));
+        }
+
+        let unit_lower = after_digits[..unit_end].to_ascii_lowercase();
+        let part = match unit_lower.as_str() {
+            "ns" | "nsec" | "nsecs" => Duration::from_nanos(value),
+            "us" | "µs" | "usec" | "usecs" => Duration::from_micros(value),
+            "ms" | "msec" | "msecs" => Duration::from_millis(value),
+            "s" | "sec" | "secs" | "second" | "seconds" => Duration::from_secs(value),
+            "m" | "min" | "mins" | "minute" | "minutes" => value
+                .checked_mul(60)
+                .map(Duration::from_secs)
+                .ok_or_else(|| format!("invalid duration '{raw}': overflow"))?,
+            "h" | "hr" | "hrs" | "hour" | "hours" => value
+                .checked_mul(3_600)
+                .map(Duration::from_secs)
+                .ok_or_else(|| format!("invalid duration '{raw}': overflow"))?,
+            "d" | "day" | "days" => value
+                .checked_mul(86_400)
+                .map(Duration::from_secs)
+                .ok_or_else(|| format!("invalid duration '{raw}': overflow"))?,
+            other => {
+                return Err(format!(
+                    "invalid duration '{raw}': unknown unit '{other}' (use ns, us, ms, s, m, h, or d)"
+                ));
+            }
+        };
+
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| format!("invalid duration '{raw}': overflow"))?;
+        rest = &after_digits[unit_end..];
+        parsed_any = true;
+    }
+
+    if !parsed_any {
+        return Err("duration must not be empty".to_owned());
+    }
+    Ok(total)
 }
 
 pub fn parse_proxy_spec(
@@ -630,5 +709,65 @@ mod tests {
             err.to_string()
                 .contains("--tui cannot be combined with --quiet")
         );
+    }
+
+    #[test]
+    fn parses_human_durations_and_rejects_invalid_inputs() {
+        assert_eq!(
+            parse_human_duration("150ms").unwrap(),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            parse_human_duration("30s").unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_human_duration("15m").unwrap(),
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(
+            parse_human_duration("2h").unwrap(),
+            Duration::from_secs(2 * 3_600)
+        );
+        assert_eq!(
+            parse_human_duration("1d").unwrap(),
+            Duration::from_secs(86_400)
+        );
+        assert_eq!(
+            parse_human_duration("1h30m").unwrap(),
+            Duration::from_secs(5_400)
+        );
+        assert_eq!(
+            parse_human_duration("1h 30m 5s").unwrap(),
+            Duration::from_secs(5_405)
+        );
+        assert_eq!(
+            parse_human_duration("500µs").unwrap(),
+            Duration::from_micros(500)
+        );
+        assert_eq!(
+            parse_human_duration("15M").unwrap(),
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(
+            parse_human_duration("2H").unwrap(),
+            Duration::from_secs(2 * 3_600)
+        );
+        assert_eq!(parse_human_duration("0s").unwrap(), Duration::ZERO);
+
+        for bad in [
+            "",
+            "   ",
+            "10",
+            "abc",
+            "10y",
+            "99999999999999999999s",
+            "999999999999999999d",
+        ] {
+            assert!(
+                parse_human_duration(bad).is_err(),
+                "expected error for duration {bad:?}"
+            );
+        }
     }
 }

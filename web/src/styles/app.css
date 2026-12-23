@@ -15,7 +15,8 @@
   --warn-bg: #fefce8;
   --radius: 10px;
   --shadow: 0 1px 2px rgba(20, 23, 28, 0.05), 0 0 0 1px rgba(20, 23, 28, 0.02);
-  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --pipe-bg: #f8f7f4;
   --pipe-fg: #14171c;
@@ -158,12 +159,24 @@ body {
   z-index: 20;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: max(0.6rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 0.6rem max(1rem, env(safe-area-inset-left));
+  padding: max(0.6rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 0.6rem
+    max(1rem, env(safe-area-inset-left));
+}
+
+.topbar-inner {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
   flex-wrap: wrap;
+}
+
+.topbar-inner.inner-wide,
+.tabs-inner.inner-wide {
+  max-width: 1280px;
 }
 
 .brand-group {
@@ -267,11 +280,17 @@ body {
 }
 
 .tabs {
-  display: flex;
-  gap: 0.25rem;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 0 1rem;
+  padding: 0 max(1rem, env(safe-area-inset-right)) 0 max(1rem, env(safe-area-inset-left));
+}
+
+.tabs-inner {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  gap: 0.25rem;
   overflow-x: auto;
 }
 
@@ -355,7 +374,9 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 0.75rem;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 }
 
 .dropzone.drag-over {
@@ -498,7 +519,8 @@ body {
   width: 100%;
   max-width: 860px;
   margin: 0 auto;
-  padding: 1rem max(1rem, env(safe-area-inset-right)) max(4.5rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+  padding: 1rem max(1rem, env(safe-area-inset-right)) max(4.5rem, env(safe-area-inset-bottom))
+    max(1rem, env(safe-area-inset-left));
 }
 
 .view-section {
@@ -640,7 +662,10 @@ body {
   align-items: center;
   justify-content: center;
   gap: 0.4rem;
-  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    transform 0.08s ease;
 }
 
 .btn:active:not(:disabled),
@@ -658,6 +683,12 @@ input:focus-visible {
   outline-offset: 2px;
 }
 
+.btn:disabled,
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .btn-primary {
   background: var(--accent);
   color: var(--accent-fg);
@@ -668,7 +699,10 @@ input:focus-visible {
 }
 
 .btn-primary:disabled {
-  opacity: 0.55;
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  border-color: var(--border);
+  opacity: 0.75;
   cursor: not-allowed;
 }
 
@@ -827,8 +861,12 @@ input:focus-visible {
     z-index: 25;
     border-top: 1px solid var(--border);
     border-bottom: none;
-    justify-content: space-around;
     padding: 0 0.25rem env(safe-area-inset-bottom);
+  }
+
+  .tabs-inner {
+    max-width: none;
+    justify-content: space-around;
   }
 
   .tab-btn {
@@ -968,11 +1006,24 @@ input:focus-visible {
   white-space: normal;
 }
 
+.pipe-search-input::placeholder,
+.composer textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
 .pipe-empty {
   padding: 2rem 1rem;
   text-align: center;
   color: var(--text-muted);
   font-family: var(--font-sans);
+}
+
+.pipe-empty-hint {
+  margin-top: 0.45rem;
+  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  opacity: 0.8;
 }
 
 .pipe-jump-btn {

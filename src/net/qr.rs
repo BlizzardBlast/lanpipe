@@ -12,7 +12,41 @@ pub fn build_join_url(tls: bool, ip: IpAddr, port: u16, token: &str) -> String {
 }
 
 pub fn render_qr_string(url: &str) -> Result<String, qr2term::QrError> {
-    qr2term::generate_qr_string(url)
+    use qr2term::render::{QrDark, QrLight};
+
+    const QUIET_ZONE: usize = 2;
+    let mut matrix = qr2term::qr::Qr::from(url)?.to_matrix();
+    matrix.surround(QUIET_ZONE, QrLight);
+    let size = matrix.size();
+    let pixels = matrix.pixels();
+
+    // Use pure Unicode half-blocks with zero ANSI escapes so QR codes render identically
+    // on TTYs, redirected/non-TTY panes, NO_COLOR consoles, and Ratatui (`--tui`).
+    // On dark terminals, white glyphs ('█') form the light quiet zone and spaces (' ')
+    // form the dark modules; on light terminals, cameras scan the inverted contrast cleanly.
+    let rows = size.div_ceil(2);
+    let mut out = String::with_capacity(rows * (size + 1));
+    for row_pair in 0..rows {
+        let top_row = row_pair * 2;
+        let bottom_row = top_row + 1;
+        for col in 0..size {
+            let top = pixels[top_row * size + col];
+            let bottom = if bottom_row < size {
+                pixels[bottom_row * size + col]
+            } else {
+                QrLight
+            };
+            let ch = match (top, bottom) {
+                (QrLight, QrLight) => '█',
+                (QrLight, QrDark) => '▀',
+                (QrDark, QrLight) => '▄',
+                (QrDark, QrDark) => ' ',
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Narrow display-only descriptor for rendering the host startup banner & QR code.
@@ -334,5 +368,35 @@ mod tests {
         let text_non_interactive = String::from_utf8(buf_non_interactive).unwrap();
         assert!(!text_non_interactive.contains("Press Tab"));
         assert!(text_non_interactive.contains("--bind <IP>"));
+    }
+
+    #[test]
+    fn render_qr_string_uses_pure_unicode_half_blocks_with_quiet_zone() {
+        let qr = render_qr_string("http://192.168.18.9:59779/join?t=testtoken123456").unwrap();
+        assert!(
+            !qr.contains('\x1b'),
+            "QR must not contain ANSI escape codes"
+        );
+        assert!(qr.contains('█'));
+        assert!(qr.contains('▀'));
+        assert!(qr.contains('▄'));
+        assert!(qr.contains(' '));
+
+        let lines: Vec<&str> = qr.lines().collect();
+        assert!(!lines.is_empty());
+        let expected_width = lines[0].chars().count();
+        assert!(expected_width >= 25);
+        assert!(
+            lines.iter().all(|l| l.chars().count() == expected_width),
+            "every QR row must have identical character width"
+        );
+        assert!(
+            lines[0].chars().all(|c| c == '█'),
+            "top quiet-zone border must be solid '█'"
+        );
+        assert!(
+            lines[lines.len() - 1].chars().all(|c| c == '█'),
+            "bottom quiet-zone border must be solid '█'"
+        );
     }
 }

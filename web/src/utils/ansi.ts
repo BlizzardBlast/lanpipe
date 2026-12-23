@@ -36,8 +36,8 @@ const BRIGHT_FG_VARS: readonly string[] = [
 ];
 
 // Matches OSC sequences (\x1b]...BEL or ST), ECMA-48 CSI sequences (\x1b[...final), or stray ESC.
-const ANSI_TOKEN_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*[ -/]*[@-~])|\x1b/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI parser intentionally matches ESC and BEL control characters.
+const ANSI_TOKEN_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*[ -/]*[@-~])|\x1b/g;
 
 function clampByte(n: number): number {
   if (!Number.isFinite(n)) return 0;
@@ -192,17 +192,16 @@ export function parseAnsiLine(raw: string): AnsiSpan[] {
     }
   };
 
-  ANSI_TOKEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = ANSI_TOKEN_RE.exec(raw)) !== null) {
-    if (match.index > cursor) {
-      pushText(raw.slice(cursor, match.index));
+  for (const match of raw.matchAll(ANSI_TOKEN_RE)) {
+    const start = match.index ?? 0;
+    if (start > cursor) {
+      pushText(raw.slice(cursor, start));
     }
     const csiBody = match[1];
-    if (csiBody !== undefined && csiBody.endsWith("m")) {
+    if (csiBody?.endsWith("m")) {
       currentStyle = applySgrParams(currentStyle, csiBody.slice(0, -1));
     }
-    cursor = match.index + match[0].length;
+    cursor = start + match[0].length;
   }
 
   if (cursor < raw.length) {

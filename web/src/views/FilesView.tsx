@@ -1,10 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ReceivedFileRecord, SharedResource } from "../api/client";
-import type {
-  TusUploadItem,
-  TusUploadSnapshot,
-  TusUploadState,
-} from "../api/tus";
+import type { TusUploadItem, TusUploadSnapshot } from "../api/tus";
+import { UploadQueueSection } from "../components/UploadQueueSection";
 import {
   collectSynchronouslyFromDrop,
   supportsDirectoryPicker,
@@ -33,7 +30,15 @@ interface FilesViewProps {
 
 function FileIcon() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      aria-hidden="true"
+    >
       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
       <polyline points="14 2 14 8 20 8" />
     </svg>
@@ -42,31 +47,18 @@ function FileIcon() {
 
 function FolderIcon() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      aria-hidden="true"
+    >
       <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
     </svg>
   );
-}
-
-function stateLabel(state: TusUploadState): string {
-  switch (state) {
-    case "queued":
-      return "Queued";
-    case "creating":
-      return "Starting…";
-    case "uploading":
-      return "Uploading";
-    case "paused":
-      return "Paused";
-    case "waiting_retry":
-      return "Paused / Offline — will resume";
-    case "completed":
-      return "Completed";
-    case "failed":
-      return "Failed";
-    case "cancelled":
-      return "Cancelled";
-  }
 }
 
 export function FilesView({
@@ -137,10 +129,6 @@ export function FilesView({
     }
   }
 
-  const hasFinished = uploads.some(
-    (u) => u.state === "completed" || u.state === "failed" || u.state === "cancelled",
-  );
-
   return (
     <div>
       {error && (
@@ -173,14 +161,29 @@ export function FilesView({
                         <div class="file-sub">{subtitle}</div>
                       </div>
                     </div>
-                    <a
-                      class="btn btn-primary"
-                      href={href}
-                      download
-                      aria-label={isDir ? `Download ${item.name} as zip` : `Download ${item.name}`}
-                    >
-                      {isDir ? "Download .zip" : "Download"}
-                    </a>
+                    {sessionClosed ? (
+                      <button
+                        type="button"
+                        class="btn btn-primary"
+                        aria-label={
+                          isDir ? `Download ${item.name} as zip` : `Download ${item.name}`
+                        }
+                        disabled
+                      >
+                        {isDir ? "Download .zip" : "Download"}
+                      </button>
+                    ) : (
+                      <a
+                        class="btn btn-primary"
+                        href={href}
+                        download
+                        aria-label={
+                          isDir ? `Download ${item.name} as zip` : `Download ${item.name}`
+                        }
+                      >
+                        {isDir ? "Download .zip" : "Download"}
+                      </a>
+                    )}
                   </div>
                 );
               })}
@@ -198,7 +201,8 @@ export function FilesView({
             </span>
           </div>
 
-          <div
+          <section
+            aria-label="File drop zone"
             class={`dropzone ${dragOver ? "drag-over" : ""}`}
             onDragOver={(e) => {
               e.preventDefault();
@@ -239,7 +243,7 @@ export function FilesView({
               />
             )}
             <p class="dropzone-hint">
-              Drag and drop files or folders here — uploads resume automatically across drops.
+              Drag and drop files or folders here — uploads resume automatically if interrupted.
             </p>
             <div class="dropzone-actions">
               <button
@@ -261,108 +265,16 @@ export function FilesView({
                 </button>
               )}
             </div>
-          </div>
+          </section>
 
-          {uploads.length > 0 && (
-            <div class="upload-queue">
-              <div class="section-header-row">
-                <h3 class="section-title">
-                  Upload Queue
-                </h3>
-                {hasFinished && (
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onClick={onClearFinished}
-                  >
-                    Clear Finished
-                  </button>
-                )}
-              </div>
-
-              <div class="card-list upload-queue-list">
-                {uploads.map((u) => {
-                  const pct =
-                    u.totalBytes > 0
-                      ? Math.min(100, Math.round((u.uploadedBytes / u.totalBytes) * 100))
-                      : u.state === "completed"
-                        ? 100
-                        : 0;
-                  const canPause =
-                    u.state === "queued" ||
-                    u.state === "creating" ||
-                    u.state === "uploading" ||
-                    u.state === "waiting_retry";
-                  const canResume = u.state === "paused" || u.state === "failed";
-                  const canCancel =
-                    u.state !== "completed" && u.state !== "cancelled";
-
-                  return (
-                    <div class="card upload-card" key={u.id}>
-                      <div class="upload-top">
-                        <div class="file-meta">
-                          <div class="file-name">{u.relativePath}</div>
-                          <div class="file-sub">
-                            {formatBytes(u.uploadedBytes)} / {formatBytes(u.totalBytes)} ({pct}%)
-                            {u.bytesPerSec > 0 ? ` · ${formatBytes(u.bytesPerSec)}/s` : ""}
-                          </div>
-                        </div>
-                        <span class={`state-pill state-${u.state}`}>
-                          {stateLabel(u.state)}
-                        </span>
-                      </div>
-
-                      <div
-                        class="progress-track"
-                        role="progressbar"
-                        aria-label={`Upload progress for ${u.relativePath}`}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={pct}
-                      >
-                        <div class="progress-fill" style={`width: ${pct}%`} />
-                      </div>
-
-                      {u.error && <div class="upload-error">{u.error}</div>}
-
-                      {(canPause || canResume || canCancel) && (
-                        <div class="upload-actions">
-                          {canPause && (
-                            <button
-                              type="button"
-                              class="btn btn-secondary"
-                              onClick={() => onPause(u.id)}
-                            >
-                              Pause
-                            </button>
-                          )}
-                          {canResume && (
-                            <button
-                              type="button"
-                              class="btn btn-primary"
-                              disabled={sessionClosed}
-                              onClick={() => onResume(u.id)}
-                            >
-                              Resume
-                            </button>
-                          )}
-                          {canCancel && (
-                            <button
-                              type="button"
-                              class="btn btn-danger"
-                              onClick={() => onCancel(u.id)}
-                            >
-                              Cancel
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          <UploadQueueSection
+            uploads={uploads}
+            sessionClosed={sessionClosed}
+            onPause={onPause}
+            onResume={onResume}
+            onCancel={onCancel}
+            onClearFinished={onClearFinished}
+          />
         </section>
       )}
 
@@ -371,7 +283,7 @@ export function FilesView({
           <h2 class="section-title">Recently Received</h2>
           <div class="card-list">
             {received.map((rec) => (
-              <div class="card file-row" key={`${rec.rel_path}-${rec.completed_at}`}>
+              <div class="card file-row" key={rec.id ?? `${rec.rel_path}-${rec.completed_at}`}>
                 <div class="file-info">
                   <span class="file-icon">
                     <FileIcon />
@@ -384,6 +296,29 @@ export function FilesView({
                     </div>
                   </div>
                 </div>
+                {rec.id ? (
+                  sessionClosed ? (
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      aria-label={`Download ${rec.name || rec.rel_path}`}
+                      disabled
+                    >
+                      Download
+                    </button>
+                  ) : (
+                    <a
+                      class="btn btn-secondary"
+                      href={`/api/files/${encodeURIComponent(rec.id)}`}
+                      download
+                      aria-label={`Download ${rec.name || rec.rel_path}`}
+                    >
+                      Download
+                    </a>
+                  )
+                ) : (
+                  <span class="state-pill">Saved on host</span>
+                )}
               </div>
             ))}
           </div>

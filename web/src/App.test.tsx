@@ -2,7 +2,10 @@ import { render } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, appendBoundedScratchItem, enabledTabs } from "./App";
 import type { SessionManifest } from "./api/client";
+import { UploadQueueSection } from "./components/UploadQueueSection";
+import { FilesView } from "./views/FilesView";
 import { buildProxyUrl } from "./views/ProxyView";
+import { RecvView } from "./views/RecvView";
 
 function mockManifest(overrides: Partial<SessionManifest> = {}): SessionManifest {
   return {
@@ -406,6 +409,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       type: "files_updated",
       payload: {
         received: {
+          id: "d_abc1234567890123",
           name: "photo.jpg",
           rel_path: "photos/2026/photo.jpg",
           size: 2048,
@@ -424,7 +428,15 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       expect(container.textContent).toContain("Android Chrome");
       expect(container.textContent).toContain("8.0 KB quota left");
     });
-    expect(container.querySelectorAll('[aria-label="Recently received files"] .file-row')).toHaveLength(1);
+    expect(
+      container.querySelectorAll('[aria-label="Recently received files"] .file-row'),
+    ).toHaveLength(1);
+    const dlLink = container.querySelector(
+      '[aria-label="Recently received files"] a[download]',
+    ) as HTMLAnchorElement | null;
+    expect(dlLink).not.toBeNull();
+    expect(dlLink?.getAttribute("href")).toBe("/api/files/d_abc1234567890123");
+    expect(dlLink?.textContent).toBe("Download");
   });
 
   it("preserves in-flight tus uploads across tab switches without aborting (CR-P1-001)", async () => {
@@ -545,11 +557,12 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify(manifest), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(manifest), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
       ),
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -652,9 +665,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     sendBtn2.click();
 
     await vi.waitFor(() => {
-      expect(container2.textContent).toContain(
-        "Another device already sent data to this session.",
-      );
+      expect(container2.textContent).toContain("Another device already sent data to this session.");
     });
   });
 
@@ -680,11 +691,12 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify(manifest), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(manifest), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
       ),
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -769,9 +781,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     expect(matchCountEl.getAttribute("aria-live")).toBe("off");
 
     // Search + Regex filter
-    const searchInput = container.querySelector(
-      '[aria-label="Search logs"]',
-    ) as HTMLInputElement;
+    const searchInput = container.querySelector('[aria-label="Search logs"]') as HTMLInputElement;
     const regexBtn = container.querySelector(
       '[aria-label="Toggle regular expression search"]',
     ) as HTMLButtonElement;
@@ -863,18 +873,18 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
   });
 
   it("formats proxy URLs across IPv4, hostnames, and IPv6 addresses", () => {
-    expect(
-      buildProxyUrl(49155, { protocol: "http:", hostname: "192.168.1.42" }),
-    ).toBe("http://192.168.1.42:49155/");
-    expect(
-      buildProxyUrl(49156, { protocol: "https:", hostname: "lanpipe-a4f2.local" }),
-    ).toBe("https://lanpipe-a4f2.local:49156/");
-    expect(
-      buildProxyUrl(49157, { protocol: "http:", hostname: "::1" }),
-    ).toBe("http://[::1]:49157/");
-    expect(
-      buildProxyUrl(49158, { protocol: "https:", hostname: "[fd00::1]" }),
-    ).toBe("https://[fd00::1]:49158/");
+    expect(buildProxyUrl(49155, { protocol: "http:", hostname: "192.168.1.42" })).toBe(
+      "http://192.168.1.42:49155/",
+    );
+    expect(buildProxyUrl(49156, { protocol: "https:", hostname: "lanpipe-a4f2.local" })).toBe(
+      "https://lanpipe-a4f2.local:49156/",
+    );
+    expect(buildProxyUrl(49157, { protocol: "http:", hostname: "::1" })).toBe(
+      "http://[::1]:49157/",
+    );
+    expect(buildProxyUrl(49158, { protocol: "https:", hostname: "[fd00::1]" })).toBe(
+      "https://[fd00::1]:49158/",
+    );
   });
 
   it("renders proxy cards, updates badges live via proxy_health WS events, and supports Open/Copy/fallback", async () => {
@@ -938,9 +948,7 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
 
     const previewLink = cards[0].querySelector("a.btn-primary") as HTMLAnchorElement;
     expect(previewLink).not.toBeNull();
-    expect(previewLink.getAttribute("href")).toBe(
-      buildProxyUrl(49201, window.location),
-    );
+    expect(previewLink.getAttribute("href")).toBe(buildProxyUrl(49201, window.location));
     expect(previewLink.getAttribute("target")).toBe("_blank");
     expect(previewLink.getAttribute("rel")).toBe("noopener noreferrer");
 
@@ -1145,11 +1153,12 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     });
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(JSON.stringify(manifest), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(manifest), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
       ),
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
@@ -1178,6 +1187,147 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
 
     await vi.waitFor(() => {
       expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    });
+  });
+
+  it("disables download buttons in FilesView when session is closed and marks upload errors as alerts", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(
+      <FilesView
+        shared={[
+          {
+            id: "f_abc",
+            name: "report.pdf",
+            kind: "file",
+            size: 1024,
+            mime: "application/pdf",
+            modified_at: null,
+          },
+        ]}
+        received={[
+          {
+            id: "d_xyz",
+            name: "photo.jpg",
+            rel_path: "photo.jpg",
+            size: 2048,
+            uploaded_by: "Android Chrome",
+            completed_at: new Date().toISOString(),
+          },
+        ]}
+        canSend={true}
+        canDrop={true}
+        readOnly={false}
+        sessionClosed={true}
+        remainingUploadBytes={1024}
+        onConflict="rename"
+        loading={false}
+        error={null}
+        uploads={[]}
+        onEnqueue={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
+        onCancel={() => {}}
+        onClearFinished={() => {}}
+      />,
+      container,
+    );
+
+    const downloadLinks = container.querySelectorAll("a[download]");
+    expect(downloadLinks.length).toBe(0);
+    const disabledButtons = container.querySelectorAll("button[disabled]");
+    expect(disabledButtons.length).toBeGreaterThanOrEqual(2);
+
+    render(
+      <UploadQueueSection
+        uploads={[
+          {
+            id: "u_1",
+            filename: "broken.bin",
+            relativePath: "broken.bin",
+            totalBytes: 100,
+            uploadedBytes: 0,
+            bytesPerSec: 0,
+            chunkSize: 1024,
+            state: "failed",
+            error: "Quota exceeded",
+            uploadUrl: null,
+          },
+        ]}
+        sessionClosed={false}
+        onPause={() => {}}
+        onResume={() => {}}
+        onCancel={() => {}}
+        onClearFinished={() => {}}
+      />,
+      container,
+    );
+    const errEl = container.querySelector(".upload-error");
+    expect(errEl?.getAttribute("role")).toBe("alert");
+    expect(errEl?.textContent).toBe("Quota exceeded");
+  });
+
+  it("allows cancelling an in-flight RecvView upload", async () => {
+    const abortSpy = vi.fn();
+    class HangingXhr {
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      withCredentials = false;
+      status = 0;
+      responseText = "";
+      open() {}
+      setRequestHeader() {}
+      send() {}
+      abort() {
+        abortSpy();
+        this.onabort?.();
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", HangingXhr);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<RecvView sessionClosed={false} />, container);
+
+    const tabs = container.querySelectorAll('[role="tab"]');
+    (tabs[1] as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(container.querySelector("textarea")).not.toBeNull();
+    });
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    textarea.value = "hello host";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    await vi.waitFor(() => {
+      const sendBtn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent === "Send",
+      );
+      expect(sendBtn?.disabled).toBe(false);
+    });
+    const sendBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Send",
+    ) as HTMLButtonElement;
+    sendBtn.click();
+
+    await vi.waitFor(() => {
+      const cancelBtn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent === "Cancel",
+      );
+      expect(cancelBtn).toBeDefined();
+    });
+    const cancelBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Cancel",
+    ) as HTMLButtonElement;
+    cancelBtn.click();
+
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      const sendAfter = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent === "Send",
+      );
+      expect(sendAfter).toBeDefined();
     });
   });
 });

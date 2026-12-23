@@ -20,9 +20,9 @@ use tokio_util::sync::CancellationToken;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::auth::middleware::{require_proxy_auth_middleware, validate_origin_middleware};
-use crate::auth::{AuthMiddlewareState, COOKIE_NAME, OriginPolicy};
+use crate::auth::{AuthMiddlewareState, COOKIE_NAME};
 use crate::cli::ProxySpec;
-use crate::error::AppError;
+use crate::error::{AppError, panic_payload_detail};
 use crate::server::{HTTP_HEADER_READ_TIMEOUT, bind_tcp_listener};
 use crate::state::{AppState, ProxyStatus, ServerEvent};
 
@@ -141,13 +141,7 @@ async fn rewrite_proxy_headers_middleware(
 }
 
 fn handle_proxy_panic(err: Box<dyn Any + Send + 'static>) -> Response {
-    let detail = if let Some(s) = err.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = err.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_owned()
-    };
+    let detail = panic_payload_detail(err.as_ref());
 
     let mut response =
         AppError::Internal(format!("proxy handler panicked: {detail}")).into_response();
@@ -160,7 +154,10 @@ fn handle_proxy_panic(err: Box<dyn Any + Send + 'static>) -> Response {
 
 /// Builds an authenticated HTTP + WebSocket reverse-proxy router for a single `--proxy`
 /// target (`FR-6.1`, `FR-6.2`, `SEC-5`).
-pub fn build_proxy_router(spec: &ProxySpec, state: Arc<AppState>) -> Router {
+///
+/// Note: `--read-only` intentionally does not apply to proxied apps; the upstream dev server
+/// owns its own mutation semantics.
+pub fn build_proxy_router(spec: &ProxySpec, lan_port: u16, state: Arc<AppState>) -> Router {
     let upstream_url = format_upstream_base_url(spec);
     let host_header_str = format_upstream_host_header(spec);
     let upstream_host_header = HeaderValue::from_str(&host_header_str)
@@ -181,7 +178,7 @@ pub fn build_proxy_router(spec: &ProxySpec, state: Arc<AppState>) -> Router {
         cancel: state.lifecycle.cancel_token(),
     };
     let auth_state = AuthMiddlewareState::from_ref(&state);
-    let origin_policy = OriginPolicy::from_ref(&state);
+    let origin_policy = state.origin_policy.for_port(lan_port);
 
     router
         .layer(middleware::from_fn_with_state(
@@ -237,7 +234,6 @@ pub async fn spawn_proxy_listeners(
 
     let mut statuses = Vec::with_capacity(bound.len());
     for ((spec, _, lan_port), online) in bound.iter().zip(probe_results) {
-        state.register_bound_port(*lan_port);
         statuses.push(ProxyStatus {
             name: spec.name.clone(),
             upstream_host: spec.upstream_host.clone(),
@@ -249,8 +245,8 @@ pub async fn spawn_proxy_listeners(
     state.proxies.write().extend(statuses);
 
     let mut handles = Vec::with_capacity(bound.len());
-    for (spec, listener, _) in bound {
-        let router = build_proxy_router(&spec, Arc::clone(&state));
+    for (spec, listener, lan_port) in bound {
+        let router = build_proxy_router(&spec, lan_port, Arc::clone(&state));
         let server_handle: Handle<SocketAddr> = Handle::new();
         state
             .lifecycle

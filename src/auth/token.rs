@@ -10,7 +10,7 @@ use rand::rngs::OsRng;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::cookie::{
     COOKIE_NAME, extract_cookie_value, format_set_cookie, iter_session_cookie_values,
@@ -26,7 +26,7 @@ pub struct AuthService {
 
 struct AuthInner {
     session_secret_b64url: String,
-    hmac_template: HmacSha256,
+    hmac_key: Zeroizing<[u8; 32]>,
     peers: PeerStore,
 }
 
@@ -40,7 +40,7 @@ impl fmt::Debug for AuthService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthService")
             .field("session_secret_b64url", &"<redacted>")
-            .field("hmac_template", &"<redacted>")
+            .field("hmac_key", &"<redacted>")
             .field("peer_count", &self.inner.peers.len())
             .finish()
     }
@@ -49,25 +49,25 @@ impl fmt::Debug for AuthService {
 impl AuthService {
     pub fn generate() -> Result<Self, std::io::Error> {
         let mut token_bytes = [0u8; 32];
-        let mut hmac_key = [0u8; 32];
+        let mut hmac_key = Zeroizing::new([0u8; 32]);
         OsRng
             .try_fill_bytes(&mut token_bytes)
             .map_err(|e| std::io::Error::other(format!("OS CSPRNG failure: {e}")))?;
         OsRng
-            .try_fill_bytes(&mut hmac_key)
+            .try_fill_bytes(hmac_key.as_mut())
             .map_err(|e| std::io::Error::other(format!("OS CSPRNG failure: {e}")))?;
 
         let session_secret_b64url = URL_SAFE_NO_PAD.encode(token_bytes);
         token_bytes.zeroize();
 
-        let hmac_template = HmacSha256::new_from_slice(&hmac_key)
+        // Validate HMAC initialization eagerly so runtime `compute_mac` cannot fail.
+        let _ = HmacSha256::new_from_slice(hmac_key.as_slice())
             .map_err(|e| std::io::Error::other(format!("HMAC key initialization failure: {e}")))?;
-        hmac_key.zeroize();
 
         Ok(Self {
             inner: Arc::new(AuthInner {
                 session_secret_b64url,
-                hmac_template,
+                hmac_key,
                 peers: PeerStore::new(),
             }),
         })
@@ -147,7 +147,7 @@ impl AuthService {
         }
 
         let provided_mac = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
-        let expected_mac = self.compute_mac(peer_id, issued_str);
+        let expected_mac = self.compute_mac(peer_id, issued_str)?;
 
         if provided_mac.len() != expected_mac.len() {
             return None;
@@ -176,17 +176,17 @@ impl AuthService {
 
     fn sign_cookie_value(&self, peer_id: &str, issued_unix: i64) -> String {
         let issued_str = issued_unix.to_string();
-        let mac_bytes = self.compute_mac(peer_id, &issued_str);
+        let mac_bytes = self.compute_mac(peer_id, &issued_str).unwrap_or([0u8; 32]);
         let sig_b64 = URL_SAFE_NO_PAD.encode(mac_bytes);
         format!("{peer_id}.{issued_str}.{sig_b64}")
     }
 
-    fn compute_mac(&self, peer_id: &str, issued_str: &str) -> [u8; 32] {
-        let mut mac = self.inner.hmac_template.clone();
+    fn compute_mac(&self, peer_id: &str, issued_str: &str) -> Option<[u8; 32]> {
+        let mut mac = HmacSha256::new_from_slice(self.inner.hmac_key.as_slice()).ok()?;
         mac.update(peer_id.as_bytes());
         mac.update(b".");
         mac.update(issued_str.as_bytes());
-        mac.finalize().into_bytes().into()
+        Some(mac.finalize().into_bytes().into())
     }
 }
 
@@ -220,7 +220,7 @@ mod tests {
         );
         assert_eq!(peer.peer_label, "iPhone Safari");
         assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("SameSite=Lax"));
         assert!(set_cookie.contains("Path=/"));
         assert!(!set_cookie.contains("Secure"));
         assert!(!set_cookie.contains("Domain="));

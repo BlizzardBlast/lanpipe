@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use dashmap::DashMap;
+use parking_lot::RwLock;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use time::OffsetDateTime;
@@ -18,7 +19,7 @@ pub struct PeerInfo {
 
 /// Bounded, concurrent in-memory registry of authenticated LAN peers.
 pub struct PeerStore {
-    peers: DashMap<String, PeerInfo>,
+    peers: RwLock<HashMap<String, PeerInfo>>,
     any_peer_connected: AtomicBool,
 }
 
@@ -32,28 +33,30 @@ impl PeerStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            peers: DashMap::new(),
+            peers: RwLock::new(HashMap::new()),
             any_peer_connected: AtomicBool::new(false),
         }
     }
 
     pub fn insert_new(&self, user_agent: Option<&str>) -> PeerInfo {
-        self.evict_oldest_if_full();
-        let peer_id = self.generate_unique_peer_id();
         let peer_label = parse_peer_label(user_agent);
+        let mut peers = self.peers.write();
+        Self::evict_oldest_if_full(&mut peers);
+        let peer_id = Self::generate_unique_peer_id(&peers);
         let info = PeerInfo {
             peer_id: peer_id.clone(),
             peer_label,
             joined_at: OffsetDateTime::now_utc(),
         };
-        self.peers.insert(peer_id, info.clone());
+        peers.insert(peer_id, info.clone());
+        drop(peers);
         self.mark_connected();
         info
     }
 
     #[must_use]
     pub fn get(&self, peer_id: &str) -> Option<PeerInfo> {
-        self.peers.get(peer_id).map(|entry| entry.clone())
+        self.peers.read().get(peer_id).cloned()
     }
 
     pub fn mark_connected(&self) {
@@ -67,17 +70,17 @@ impl PeerStore {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.peers.len()
+        self.peers.read().len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.peers.is_empty()
+        self.peers.read().is_empty()
     }
 
     #[must_use]
     pub fn list_peers(&self) -> Vec<PeerInfo> {
-        let mut list: Vec<PeerInfo> = self.peers.iter().map(|entry| entry.clone()).collect();
+        let mut list: Vec<PeerInfo> = self.peers.read().values().cloned().collect();
         list.sort_by(|a, b| {
             b.joined_at
                 .cmp(&a.joined_at)
@@ -86,26 +89,25 @@ impl PeerStore {
         list
     }
 
-    fn evict_oldest_if_full(&self) {
-        while self.peers.len() >= MAX_ACTIVE_PEERS {
-            let oldest_key = self
-                .peers
+    fn evict_oldest_if_full(peers: &mut HashMap<String, PeerInfo>) {
+        while peers.len() >= MAX_ACTIVE_PEERS {
+            let oldest_key = peers
                 .iter()
-                .min_by_key(|entry| entry.value().joined_at)
-                .map(|entry| entry.key().clone());
+                .min_by_key(|(_, info)| info.joined_at)
+                .map(|(key, _)| key.clone());
             match oldest_key {
                 Some(key) => {
-                    self.peers.remove(&key);
+                    peers.remove(&key);
                 }
                 None => break,
             }
         }
     }
 
-    fn generate_unique_peer_id(&self) -> String {
+    fn generate_unique_peer_id(peers: &HashMap<String, PeerInfo>) -> String {
         for _ in 0..8 {
             let candidate = generate_peer_id();
-            if !self.peers.contains_key(&candidate) {
+            if !peers.contains_key(&candidate) {
                 return candidate;
             }
         }

@@ -131,12 +131,7 @@ export function ScratchpadView({
               <pre class="note-body">
                 {tokenizeSafeLinks(item.text).map((seg, idx) =>
                   seg.kind === "link" ? (
-                    <a
-                      key={idx}
-                      href={seg.href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
+                    <a key={idx} href={seg.href} target="_blank" rel="noopener noreferrer">
                       {seg.value}
                     </a>
                   ) : (

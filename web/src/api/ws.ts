@@ -114,7 +114,15 @@ export class LanpipeSocket {
     ws.onmessage = (event) => {
       if (this.ws !== ws || typeof event.data !== "string") return;
       try {
-        const msg = JSON.parse(event.data) as ServerWsMessage;
+        const parsed: unknown = JSON.parse(event.data);
+        if (
+          parsed === null ||
+          typeof parsed !== "object" ||
+          typeof (parsed as { type?: unknown }).type !== "string"
+        ) {
+          return;
+        }
+        const msg = parsed as ServerWsMessage;
         if (msg.type === "session_closing") {
           this.stopped = true;
           this.callbacks.onStateChange("closed");

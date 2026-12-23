@@ -1,19 +1,25 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-/// Encapsulates strict RFC 6454 `Origin` validation (`SEC-4`).
+#[derive(Clone, Copy, Debug)]
+enum OriginPortScope {
+    Workspace,
+    Fixed(u16),
+}
+
+/// Encapsulates strict RFC 6454 `Origin` validation (`SEC-4`) isolated per listener port.
 #[derive(Clone, Debug)]
 pub struct OriginPolicy {
     inner: Arc<OriginPolicyInner>,
+    scope: OriginPortScope,
 }
 
 #[derive(Debug)]
 struct OriginPolicyInner {
     tls: bool,
     allowed_hosts: Vec<String>,
-    bound_ports: RwLock<HashSet<u16>>,
+    workspace_port: RwLock<Option<u16>>,
     mdns_host: RwLock<Option<String>>,
 }
 
@@ -24,14 +30,25 @@ impl OriginPolicy {
             inner: Arc::new(OriginPolicyInner {
                 tls,
                 allowed_hosts,
-                bound_ports: RwLock::new(HashSet::new()),
+                workspace_port: RwLock::new(None),
                 mdns_host: RwLock::new(None),
             }),
+            scope: OriginPortScope::Workspace,
+        }
+    }
+
+    /// Returns a policy sharing host/TLS/mDNS settings but accepting only `port`
+    /// (preventing cross-port access between `--proxy` listeners and the Workspace API).
+    #[must_use]
+    pub fn for_port(&self, port: u16) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            scope: OriginPortScope::Fixed(port),
         }
     }
 
     pub fn register_bound_port(&self, port: u16) {
-        self.inner.bound_ports.write().insert(port);
+        *self.inner.workspace_port.write() = Some(port);
     }
 
     pub fn set_mdns_host(&self, host: Option<String>) {
@@ -49,7 +66,13 @@ impl OriginPolicy {
             return false;
         }
 
-        if !self.inner.bound_ports.read().contains(&port) {
+        let port_allowed = match self.scope {
+            OriginPortScope::Workspace => {
+                self.inner.workspace_port.read().is_some_and(|p| p == port)
+            }
+            OriginPortScope::Fixed(expected) => port == expected,
+        };
+        if !port_allowed {
             return false;
         }
 
@@ -154,5 +177,29 @@ mod tests {
         https_policy.register_bound_port(443);
         assert!(https_policy.is_allowed("https://192.168.1.42"));
         assert!(!https_policy.is_allowed("http://192.168.1.42"));
+    }
+
+    #[test]
+    fn workspace_and_proxy_origin_policies_are_isolated_per_port() {
+        let workspace = OriginPolicy::new(false, vec!["127.0.0.1".to_owned()]);
+        workspace.register_bound_port(49152);
+        let proxy_a = workspace.for_port(49153);
+        let proxy_b = workspace.for_port(49154);
+
+        workspace.set_mdns_host(Some("lanpipe-1234.local".to_owned()));
+
+        assert!(workspace.is_allowed("http://127.0.0.1:49152"));
+        assert!(workspace.is_allowed("http://lanpipe-1234.local:49152"));
+        assert!(!workspace.is_allowed("http://127.0.0.1:49153"));
+        assert!(!workspace.is_allowed("http://127.0.0.1:49154"));
+
+        assert!(proxy_a.is_allowed("http://127.0.0.1:49153"));
+        assert!(proxy_a.is_allowed("http://lanpipe-1234.local:49153"));
+        assert!(!proxy_a.is_allowed("http://127.0.0.1:49152"));
+        assert!(!proxy_a.is_allowed("http://127.0.0.1:49154"));
+
+        assert!(proxy_b.is_allowed("http://127.0.0.1:49154"));
+        assert!(!proxy_b.is_allowed("http://127.0.0.1:49152"));
+        assert!(!proxy_b.is_allowed("http://127.0.0.1:49153"));
     }
 }

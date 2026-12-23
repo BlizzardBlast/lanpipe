@@ -1,6 +1,16 @@
+import {
+  buildStorageKey,
+  loadPersistedUpload,
+  removePersistedUpload,
+  savePersistedUpload,
+} from "./tusStorage";
+
+export { buildStorageKey };
+
 export const MIN_CHUNK_SIZE = 1 * 1024 * 1024;
-export const DEFAULT_CHUNK_SIZE = 2 * 1024 * 1024;
-export const MAX_CHUNK_SIZE = 4 * 1024 * 1024;
+export const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
+export const MID_CHUNK_SIZE = 8 * 1024 * 1024;
+export const MAX_CHUNK_SIZE = 16 * 1024 * 1024;
 export const RETRY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
 export type TusUploadState =
@@ -31,12 +41,6 @@ export interface TusUploadSnapshot {
   uploadUrl: string | null;
 }
 
-interface PersistedUpload {
-  uploadUrl: string;
-  offset: number;
-  fingerprint: string;
-}
-
 interface ApiErrorPayload {
   error?: {
     code?: string;
@@ -58,62 +62,7 @@ export function buildUploadMetadata(filename: string, relativePath: string): str
   return `filename ${encodeBase64Utf8(filename)},relativePath ${encodeBase64Utf8(relativePath)}`;
 }
 
-export function buildStorageKey(
-  sessionId: string,
-  relativePath: string,
-  size: number,
-  lastModified: number,
-): string {
-  return `lanpipe:tus:${sessionId}:${relativePath}:${size}:${lastModified}`;
-}
-
-function loadPersistedUpload(key: string, fingerprint: string): PersistedUpload | null {
-  try {
-    if (typeof sessionStorage === "undefined") return null;
-    const raw = sessionStorage.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedUpload>;
-    if (
-      typeof parsed.uploadUrl === "string" &&
-      parsed.uploadUrl.startsWith("/api/uploads/") &&
-      typeof parsed.offset === "number" &&
-      parsed.fingerprint === fingerprint
-    ) {
-      return {
-        uploadUrl: parsed.uploadUrl,
-        offset: parsed.offset,
-        fingerprint: parsed.fingerprint,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function savePersistedUpload(key: string, data: PersistedUpload): void {
-  try {
-    if (typeof sessionStorage !== "undefined") {
-      sessionStorage.setItem(key, JSON.stringify(data));
-    }
-  } catch {
-    // Ignore storage quota or private-browsing restrictions
-  }
-}
-
-function removePersistedUpload(key: string): void {
-  try {
-    if (typeof sessionStorage !== "undefined") {
-      sessionStorage.removeItem(key);
-    }
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-async function parseErrorResponse(
-  resp: Response,
-): Promise<{ code: string; message: string }> {
+async function parseErrorResponse(resp: Response): Promise<{ code: string; message: string }> {
   let code = `HTTP_${resp.status}`;
   let message = `Upload failed (${resp.status})`;
   try {
@@ -423,8 +372,7 @@ export class TusUploadQueue {
               : "Connection interrupted — retrying…";
         this.emit();
 
-        const delayMs =
-          RETRY_BACKOFF_MS[Math.min(task.retryAttempt, RETRY_BACKOFF_MS.length - 1)];
+        const delayMs = RETRY_BACKOFF_MS[Math.min(task.retryAttempt, RETRY_BACKOFF_MS.length - 1)];
         task.retryAttempt += 1;
         await this.waitForRetryOrWake(task, delayMs);
 
@@ -580,8 +528,7 @@ export class TusUploadQueue {
         }
 
         const serverOffsetRaw = resp.headers.get("Upload-Offset");
-        const parsedOffset =
-          serverOffsetRaw !== null ? Number(serverOffsetRaw) : end;
+        const parsedOffset = serverOffsetRaw !== null ? Number(serverOffsetRaw) : end;
         task.uploadedBytes = Number.isFinite(parsedOffset)
           ? Math.min(parsedOffset, task.totalBytes)
           : end;
@@ -594,10 +541,12 @@ export class TusUploadQueue {
         // Adapt chunk size based on observed link throughput
         if (speed >= 12 * 1024 * 1024) {
           task.chunkSize = MAX_CHUNK_SIZE;
-        } else if (speed < 1.5 * 1024 * 1024) {
-          task.chunkSize = MIN_CHUNK_SIZE;
-        } else {
+        } else if (speed >= 4 * 1024 * 1024) {
+          task.chunkSize = MID_CHUNK_SIZE;
+        } else if (speed >= 1.5 * 1024 * 1024) {
           task.chunkSize = DEFAULT_CHUNK_SIZE;
+        } else {
+          task.chunkSize = MIN_CHUNK_SIZE;
         }
 
         savePersistedUpload(task.storageKey, {

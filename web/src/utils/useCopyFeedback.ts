@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { copyText } from "./clipboard";
 
 export interface CopyFeedbackState {
@@ -18,14 +18,14 @@ export function useCopyFeedback(resetMs = 1500): CopyFeedbackState {
   const timerRef = useRef<number | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
 
-  function dismissFallback() {
+  const dismissFallback = useCallback(() => {
     setFallbackText(null);
     const target = triggerRef.current;
     triggerRef.current = null;
-    if (target && target.isConnected) {
+    if (target?.isConnected) {
       target.focus();
     }
-  }
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -44,7 +44,7 @@ export function useCopyFeedback(resetMs = 1500): CopyFeedbackState {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fallbackText]);
+  }, [fallbackText, dismissFallback]);
 
   async function copy(key: string, text: string): Promise<void> {
     // Capture trigger before `copyText` runs the hidden-textarea `execCommand` fallback,

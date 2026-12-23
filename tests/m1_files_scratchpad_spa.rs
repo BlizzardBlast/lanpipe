@@ -709,3 +709,109 @@ async fn embedded_spa_serves_br_gz_etag_304_and_zero_external_assets() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_upgrade_rejects_with_429_when_connection_cap_is_exhausted() {
+    let server = TestServer::start(&[]).await;
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "Windows Chrome/130.0").await;
+
+    let permits = server
+        .state
+        .ws_permits
+        .clone()
+        .try_acquire_many_owned(lanpipe::state::MAX_CONCURRENT_WS_CONNECTIONS as u32)
+        .expect("drain all ws permits");
+
+    let mut req = server.ws_url().into_client_request().unwrap();
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    let err = tokio_tungstenite::connect_async(req)
+        .await
+        .expect_err("ws upgrade must be rejected when cap reached");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+        other => panic!("expected HTTP 429 error, got {other:?}"),
+    }
+
+    drop(permits);
+
+    let mut ws = connect_ws(&server, &cookie, None).await;
+    assert_eq!(next_ws_json(&mut ws).await["type"], "hello");
+    let _ = ws.close(None).await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn stalled_file_download_times_out_and_releases_download_permit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let big_file = dir.path().join("big.bin");
+    // Large enough to exceed socket send buffers and the 4-chunk mpsc queue.
+    std::fs::write(&big_file, vec![0x5Au8; 4 * 1024 * 1024]).expect("write big file");
+
+    let cli = Cli::try_parse_from([
+        "lanpipe",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "0",
+        big_file.to_str().unwrap(),
+    ])
+    .expect("parse cli");
+    let mut cfg = cli.resolve_config(true).expect("resolve cfg");
+    cfg.body_read_timeout = Duration::from_millis(300);
+    let state = AppState::new(cfg).expect("create state");
+    let (listener, _) = bind_tcp_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).expect("bind");
+    let router = build_router(Arc::clone(&state));
+    let (addr, handle) =
+        spawn_workspace_server(listener, router, Arc::clone(&state)).expect("spawn");
+    let server = TestServer {
+        addr,
+        state,
+        handle,
+    };
+
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "Android Chrome/130.0").await;
+    let file_id = server.state.resources.list_descriptors()[0].id.clone();
+
+    let mut tcp = tokio::net::TcpStream::connect(server.addr)
+        .await
+        .expect("connect raw tcp");
+    let req = format!(
+        "GET /api/files/{file_id} HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+        server.addr
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    tcp.flush().await.unwrap();
+
+    // Read only the status line and stop reading so the download producer stalls.
+    let mut head_buf = vec![0u8; 512];
+    let n = tcp.read(&mut head_buf).await.expect("read headers");
+    let head = String::from_utf8_lossy(&head_buf[..n]);
+    assert!(head.contains("200 OK"), "expected 200 OK, got {head:?}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if server.state.download_permits.available_permits()
+            == lanpipe::state::MAX_CONCURRENT_DOWNLOADS
+            && server.state.lifecycle.active_transfers() == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        server.state.download_permits.available_permits(),
+        lanpipe::state::MAX_CONCURRENT_DOWNLOADS
+    );
+    assert_eq!(server.state.lifecycle.active_transfers(), 0);
+
+    drop(tcp);
+    server.shutdown().await;
+}

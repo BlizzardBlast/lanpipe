@@ -1,5 +1,5 @@
 import type { PipeFrame } from "../api/ws";
-import { parseAnsiLine, type AnsiSpan } from "./ansi";
+import { type AnsiSpan, parseAnsiLine } from "./ansi";
 
 export const DEFAULT_PIPE_BUFFER_LINES = 5000;
 const MAX_LAG_BANNERS = 64;
@@ -106,8 +106,7 @@ export function applyPipeBacklog(
 ): PipeLogState {
   const rawEntries: PipeLogEntry[] = payload.frames.map(buildLineEntry);
   const { entries, lineCount } = trimToMaxLines(rawEntries, rawEntries.length, maxLines);
-  const maxFrameSeq =
-    payload.frames.length > 0 ? payload.frames[payload.frames.length - 1].seq : 0;
+  const maxFrameSeq = payload.frames.length > 0 ? payload.frames[payload.frames.length - 1].seq : 0;
   const lastSeq = Math.max(payload.last_seq, maxFrameSeq);
 
   return {

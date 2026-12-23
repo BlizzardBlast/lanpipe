@@ -25,7 +25,7 @@ With one terminal command, `lanpipe` spawns an ephemeral, capability-secured loc
 
 `lanpipe` assumes hostile devices may share the same office, conference, or café Wi-Fi subnet:
 
-* **256-bit Capability Token → Signed Cookie (`SEC-1`):** Fresh `OsRng` capability token in `/join?t=...` verified in constant time (`subtle`), immediately exchanged for an HMAC-SHA256 `HttpOnly; SameSite=Strict; Path=/` cookie (`+ Secure` with `--tls`) via `303 See Other` with `Cache-Control: no-store`.
+* **256-bit Capability Token → Signed Cookie (`SEC-1`):** Fresh `OsRng` capability token in `/join?t=...` verified in constant time (`subtle`), immediately exchanged for an HMAC-SHA256 `HttpOnly; SameSite=Lax; Path=/` cookie (`+ Secure` with `--tls`) via `303 See Other` with `Cache-Control: no-store`.
 * **Zero Implicit Filesystem Exposure (`SEC-2`):** Running `lanpipe` with no positional paths never exposes `$PWD`.
 * **Upload Path Containment & Quotas (`SEC-3`):** Strict `path_guard` defense against path traversal, reserved device names, and symlink escapes; staging under `.lanpipe-staging/` with atomic final rename and enforced session quotas.
 * **Cross-Site & DNS-Rebinding Defense (`SEC-4`):** Strict server-side `Origin` allowlist on authenticated API and WebSocket requests, plus `CSP`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`.

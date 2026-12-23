@@ -43,11 +43,7 @@ function ansiStyleToCss(style: AnsiStyle): JSX.CSSProperties | undefined {
   return css;
 }
 
-function estimateRowHeight(
-  entry: PipeLogEntry,
-  wrapLines: boolean,
-  charsPerLine: number,
-): number {
+function estimateRowHeight(entry: PipeLogEntry, wrapLines: boolean, charsPerLine: number): number {
   if (entry.kind === "lag") {
     return LAG_ROW_HEIGHT_PX;
   }
@@ -114,12 +110,25 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
 
   const charsPerLine = Math.max(24, Math.floor((viewportSize.width - 28) / 7.8));
 
+  const rowHeightCacheRef = useRef(
+    new WeakMap<PipeLogEntry, { wrap: boolean; cpl: number; h: number }>(),
+  );
+
   const offsets = useMemo(() => {
+    const cache = rowHeightCacheRef.current;
     const result = new Array<number>(filtered.entries.length + 1);
     result[0] = 0;
     for (let i = 0; i < filtered.entries.length; i += 1) {
-      result[i + 1] =
-        result[i] + estimateRowHeight(filtered.entries[i], wrapLines, charsPerLine);
+      const entry = filtered.entries[i];
+      const cached = cache.get(entry);
+      let rowHeight: number;
+      if (cached && cached.wrap === wrapLines && cached.cpl === charsPerLine) {
+        rowHeight = cached.h;
+      } else {
+        rowHeight = estimateRowHeight(entry, wrapLines, charsPerLine);
+        cache.set(entry, { wrap: wrapLines, cpl: charsPerLine, h: rowHeight });
+      }
+      result[i + 1] = result[i] + rowHeight;
     }
     return result;
   }, [filtered.entries, wrapLines, charsPerLine]);
@@ -317,11 +326,19 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
         >
           {filtered.entries.length === 0 ? (
             <div class="pipe-empty">
-              {query !== ""
-                ? "No matching log lines."
-                : logState.eof
-                  ? "Stream ended with no output."
-                  : "Waiting for piped stdin output…"}
+              {query !== "" ? (
+                "No matching log lines."
+              ) : logState.eof ? (
+                "Stream ended with no output."
+              ) : (
+                <>
+                  <div>Waiting for piped stdin output…</div>
+                  <div class="pipe-empty-hint">
+                    Pipe any command into lanpipe (e.g. npm run dev 2&gt;&amp;1 | lanpipe) to stream
+                    live logs here.
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <div
@@ -361,11 +378,7 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
         </div>
 
         {!autoScroll && filtered.entries.length > 0 && (
-          <button
-            type="button"
-            class="btn btn-primary pipe-jump-btn"
-            onClick={jumpToLive}
-          >
+          <button type="button" class="btn btn-primary pipe-jump-btn" onClick={jumpToLive}>
             Jump to live ↓
           </button>
         )}

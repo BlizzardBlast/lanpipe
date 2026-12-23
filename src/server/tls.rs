@@ -1,23 +1,36 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::io;
 use std::net::IpAddr;
 
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{CertificateParams, DnType, KeyPair};
 use time::{Duration, OffsetDateTime};
+use zeroize::Zeroizing;
 
 use crate::cli::SessionConfig;
 
 pub const EPHEMERAL_CERT_VALIDITY: Duration = Duration::hours(24);
 pub const EPHEMERAL_CERT_CLOCK_SKEW: Duration = Duration::minutes(5);
 
-#[derive(Debug, Clone)]
 pub struct GeneratedCertPem {
     pub cert_pem: Vec<u8>,
-    pub key_pem: Vec<u8>,
+    pub key_pem: Zeroizing<Vec<u8>>,
     pub sans: Vec<String>,
     pub not_before: OffsetDateTime,
     pub not_after: OffsetDateTime,
+}
+
+impl fmt::Debug for GeneratedCertPem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratedCertPem")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"<redacted>")
+            .field("sans", &self.sans)
+            .field("not_before", &self.not_before)
+            .field("not_after", &self.not_after)
+            .finish()
+    }
 }
 
 /// Generates an ephemeral self-signed X.509 certificate covering all candidate LAN IPs,
@@ -67,7 +80,7 @@ pub fn generate_ephemeral_self_signed_pem(
 
     Ok(GeneratedCertPem {
         cert_pem: cert.pem().into_bytes(),
-        key_pem: key_pair.serialize_pem().into_bytes(),
+        key_pem: Zeroizing::new(key_pair.serialize_pem().into_bytes()),
         sans,
         not_before,
         not_after,
@@ -104,9 +117,12 @@ pub async fn build_tls_config(
     }
 
     let generated = generate_ephemeral_self_signed_pem(candidate_ips, mdns_host)?;
-    let rustls_config = RustlsConfig::from_pem(generated.cert_pem, generated.key_pem)
-        .await
-        .map_err(|err| io::Error::other(format!("failed to load generated TLS config: {err}")))?;
+    let rustls_config =
+        RustlsConfig::from_pem(generated.cert_pem.clone(), generated.key_pem.to_vec())
+            .await
+            .map_err(|err| {
+                io::Error::other(format!("failed to load generated TLS config: {err}"))
+            })?;
     Ok(Some(rustls_config))
 }
 
@@ -131,6 +147,7 @@ mod tests {
         let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
         let generated =
             generate_ephemeral_self_signed_pem(&[lan_ip], Some("lanpipe-a4f2.local.")).unwrap();
+        assert!(!format!("{generated:?}").contains("PRIVATE KEY"));
         assert!(generated.sans.contains(&"192.168.1.42".to_owned()));
         assert!(generated.sans.contains(&"127.0.0.1".to_owned()));
         assert!(generated.sans.contains(&"localhost".to_owned()));
@@ -156,7 +173,7 @@ mod tests {
         let key_path = dir.path().join("key.pem");
         let generated = generate_ephemeral_self_signed_pem(&[], None).unwrap();
         std::fs::write(&cert_path, &generated.cert_pem).unwrap();
-        std::fs::write(&key_path, &generated.key_pem).unwrap();
+        std::fs::write(&key_path, generated.key_pem.as_slice()).unwrap();
 
         let cli = Cli::try_parse_from([
             "lanpipe",

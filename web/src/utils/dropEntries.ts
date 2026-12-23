@@ -37,8 +37,9 @@ export async function readAllDirectoryEntries(
 export async function walkEntry(entry: WebkitFileEntry, prefix: string): Promise<TusUploadItem[]> {
   const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
   if (entry.isFile && entry.file) {
+    const getFile = entry.file;
     const file = await new Promise<File>((resolve, reject) => {
-      entry.file!(resolve, reject);
+      getFile.call(entry, resolve, reject);
     });
     return [{ file, relativePath: rel }];
   }
