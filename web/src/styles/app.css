@@ -15,7 +15,8 @@
   --warn-bg: #fefce8;
   --radius: 10px;
   --shadow: 0 1px 2px rgba(20, 23, 28, 0.05), 0 0 0 1px rgba(20, 23, 28, 0.02);
-  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --pipe-bg: #f8f7f4;
   --pipe-fg: #14171c;
@@ -158,7 +159,8 @@ body {
   z-index: 20;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: max(0.6rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 0.6rem max(1rem, env(safe-area-inset-left));
+  padding: max(0.6rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 0.6rem
+    max(1rem, env(safe-area-inset-left));
 }
 
 .topbar-inner {
@@ -372,7 +374,9 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 0.75rem;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 }
 
 .dropzone.drag-over {
@@ -515,7 +519,8 @@ body {
   width: 100%;
   max-width: 860px;
   margin: 0 auto;
-  padding: 1rem max(1rem, env(safe-area-inset-right)) max(4.5rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+  padding: 1rem max(1rem, env(safe-area-inset-right)) max(4.5rem, env(safe-area-inset-bottom))
+    max(1rem, env(safe-area-inset-left));
 }
 
 .view-section {
@@ -657,7 +662,10 @@ body {
   align-items: center;
   justify-content: center;
   gap: 0.4rem;
-  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    transform 0.08s ease;
 }
 
 .btn:active:not(:disabled),

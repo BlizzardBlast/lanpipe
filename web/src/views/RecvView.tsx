@@ -121,10 +121,17 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
     xhr.onabort = () => {
       if (xhrRef.current === xhr) {
         xhrRef.current = null;
+        setStatus((prev) => (prev.kind === "sending" ? { kind: "ready" } : prev));
       }
     };
 
     xhr.send(payload);
+  }
+
+  function handleCancel() {
+    xhrRef.current?.abort();
+    xhrRef.current = null;
+    setStatus({ kind: "ready" });
   }
 
   function handleModeKeyDown(e: KeyboardEvent) {
@@ -154,7 +161,8 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
     <section class="card recv-card" aria-label="Send to Host Terminal">
       <h1 class="recv-title">Send to Host Terminal</h1>
       <p class="recv-sub">
-        Streams raw bytes directly to host <code>stdout</code>. Only the first submission is accepted.
+        Streams raw bytes directly to host <code>stdout</code>. Only the first submission is
+        accepted.
       </p>
 
       {status.kind === "delivered" ? (
@@ -207,13 +215,10 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
             </button>
           </div>
 
-          <div
-            id={`recv-panel-${mode}`}
-            role="tabpanel"
-            aria-labelledby={`recv-tab-${mode}`}
-          >
+          <div id={`recv-panel-${mode}`} role="tabpanel" aria-labelledby={`recv-tab-${mode}`}>
             {mode === "file" ? (
-              <div
+              <section
+                aria-label="Single file drop zone"
                 class={`dropzone ${dragOver ? "drag-over" : ""}`}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -263,7 +268,7 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
                 >
                   {selectedFile ? "Change File" : "Select File"}
                 </button>
-              </div>
+              </section>
             ) : (
               <div class="composer recv-composer">
                 <textarea
@@ -276,9 +281,7 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
                     if (status.kind === "error") setStatus({ kind: "ready" });
                   }}
                 />
-                <div class="byte-counter">
-                  {utf8ByteLength(textPayload).toLocaleString()} bytes
-                </div>
+                <div class="byte-counter">{utf8ByteLength(textPayload).toLocaleString()} bytes</div>
               </div>
             )}
           </div>
@@ -302,12 +305,12 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
           )}
 
           <div class="recv-actions">
-            <button
-              type="button"
-              class="btn btn-primary"
-              disabled={!canSend}
-              onClick={handleSend}
-            >
+            {isBusy && (
+              <button type="button" class="btn btn-danger" onClick={handleCancel}>
+                Cancel
+              </button>
+            )}
+            <button type="button" class="btn btn-primary" disabled={!canSend} onClick={handleSend}>
               {isBusy ? "Sending…" : "Send"}
             </button>
           </div>

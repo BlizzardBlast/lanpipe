@@ -43,11 +43,7 @@ function ansiStyleToCss(style: AnsiStyle): JSX.CSSProperties | undefined {
   return css;
 }
 
-function estimateRowHeight(
-  entry: PipeLogEntry,
-  wrapLines: boolean,
-  charsPerLine: number,
-): number {
+function estimateRowHeight(entry: PipeLogEntry, wrapLines: boolean, charsPerLine: number): number {
   if (entry.kind === "lag") {
     return LAG_ROW_HEIGHT_PX;
   }
@@ -338,7 +334,8 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
                 <>
                   <div>Waiting for piped stdin output…</div>
                   <div class="pipe-empty-hint">
-                    Pipe any command into lanpipe (e.g. npm run dev 2&gt;&amp;1 | lanpipe) to stream live logs here.
+                    Pipe any command into lanpipe (e.g. npm run dev 2&gt;&amp;1 | lanpipe) to stream
+                    live logs here.
                   </div>
                 </>
               )}
@@ -381,11 +378,7 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
         </div>
 
         {!autoScroll && filtered.entries.length > 0 && (
-          <button
-            type="button"
-            class="btn btn-primary pipe-jump-btn"
-            onClick={jumpToLive}
-          >
+          <button type="button" class="btn btn-primary pipe-jump-btn" onClick={jumpToLive}>
             Jump to live ↓
           </button>
         )}

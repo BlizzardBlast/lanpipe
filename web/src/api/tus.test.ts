@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  buildStorageKey,
+  buildUploadMetadata,
   DEFAULT_CHUNK_SIZE,
+  encodeBase64Utf8,
   MAX_CHUNK_SIZE,
   MIN_CHUNK_SIZE,
   TusUploadQueue,
-  buildStorageKey,
-  buildUploadMetadata,
-  encodeBase64Utf8,
   type TusUploadSnapshot,
 } from "./tus";
 
@@ -51,7 +51,7 @@ describe("tus resumable upload client", () => {
       }
       if (method === "PATCH" && url === "/api/uploads/u1") {
         const start = Number(headers.get("Upload-Offset"));
-        const bodyLen = (init?.body as Blob).size;
+        const bodyLen = (init?.body as Blob | undefined)?.size ?? 0;
         return new Response(null, {
           status: 204,
           headers: {
@@ -131,7 +131,7 @@ describe("tus resumable upload client", () => {
           throw new TypeError("Network dropped");
         }
         const start = Number(new Headers(init?.headers).get("Upload-Offset"));
-        const bodyLen = (init?.body as Blob).size;
+        const bodyLen = (init?.body as Blob | undefined)?.size ?? 0;
         return new Response(null, {
           status: 204,
           headers: { "Upload-Offset": String(start + bodyLen) },

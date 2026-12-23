@@ -14,7 +14,7 @@ export function useUploadQueue(
   onUploadFinishedRef.current = onUploadFinished;
 
   useEffect(() => {
-    if (!session || !session.capabilities.drop || session.read_only) {
+    if (!session?.capabilities.drop || session.read_only) {
       queueRef.current?.dispose();
       queueRef.current = null;
       setUploads([]);

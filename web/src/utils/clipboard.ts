@@ -14,8 +14,7 @@ export async function copyText(text: string): Promise<boolean> {
     return false;
   }
 
-  const prevActive =
-    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const el = document.createElement("textarea");
   el.value = text;
   el.setAttribute("readonly", "");
@@ -34,7 +33,7 @@ export async function copyText(text: string): Promise<boolean> {
     ok = false;
   } finally {
     document.body.removeChild(el);
-    if (prevActive && prevActive.isConnected) {
+    if (prevActive?.isConnected) {
       prevActive.focus({ preventScroll: true });
     }
   }

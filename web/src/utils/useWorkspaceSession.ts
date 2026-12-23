@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   ApiError,
+  type FilesResponse,
   fetchFiles,
   fetchSession,
-  type FilesResponse,
   type SessionManifest,
 } from "../api/client";
-import { LanpipeSocket, type ConnectionState, type ScratchItem } from "../api/ws";
+import { type ConnectionState, LanpipeSocket, type ScratchItem } from "../api/ws";
 import {
   applyPipeBacklog,
   applyPipeChunk,
@@ -17,6 +17,8 @@ import {
   type PipeLogState,
 } from "./pipeLog";
 import { appendBoundedScratchItem } from "./scratchpad";
+
+export const MAX_RECEIVED_FILES = 1000;
 
 export function useWorkspaceSession(onManifestLoaded: (manifest: SessionManifest) => void) {
   const [session, setSession] = useState<SessionManifest | null>(null);
@@ -77,8 +79,7 @@ export function useWorkspaceSession(onManifestLoaded: (manifest: SessionManifest
       try {
         const manifest = await fetchSession();
         if (cancelled) return;
-        pipeBufferLinesRef.current =
-          manifest.limits.pipe_buffer_lines ?? DEFAULT_PIPE_BUFFER_LINES;
+        pipeBufferLinesRef.current = manifest.limits.pipe_buffer_lines ?? DEFAULT_PIPE_BUFFER_LINES;
         setSession(manifest);
         onManifestLoadedRef.current(manifest);
         setBootError(null);
@@ -106,11 +107,7 @@ export function useWorkspaceSession(onManifestLoaded: (manifest: SessionManifest
                 break;
               case "pipe_lagged":
                 setPipeLog((prev) =>
-                  applyPipeLagged(
-                    prev,
-                    msg.payload.skipped_frames,
-                    pipeBufferLinesRef.current,
-                  ),
+                  applyPipeLagged(prev, msg.payload.skipped_frames, pipeBufferLinesRef.current),
                 );
                 break;
               case "pipe_eof":
@@ -130,15 +127,16 @@ export function useWorkspaceSession(onManifestLoaded: (manifest: SessionManifest
               case "files_updated": {
                 const incoming = msg.payload.received;
                 setFiles((prev) => {
-                  const exists = prev.received.some(
-                    (r) =>
-                      r.rel_path === incoming.rel_path &&
-                      r.completed_at === incoming.completed_at,
+                  const exists = prev.received.some((r) =>
+                    incoming.id
+                      ? r.id === incoming.id
+                      : r.rel_path === incoming.rel_path &&
+                        r.completed_at === incoming.completed_at,
                   );
                   if (exists) return prev;
                   return {
                     ...prev,
-                    received: [incoming, ...prev.received],
+                    received: [incoming, ...prev.received].slice(0, MAX_RECEIVED_FILES),
                   };
                 });
                 refreshSession();

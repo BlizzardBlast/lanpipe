@@ -67,11 +67,7 @@ export function App() {
   }
 
   const statusLabel =
-    connState === "live"
-      ? "Live"
-      : connState === "closed"
-        ? "Session Closed"
-        : "Reconnecting…";
+    connState === "live" ? "Live" : connState === "closed" ? "Session Closed" : "Reconnecting…";
 
   return (
     <div class="shell">

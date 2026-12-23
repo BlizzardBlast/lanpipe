@@ -17,8 +17,7 @@ export function buildProxyUrl(
 ): string {
   const protocol = loc.protocol === "https:" ? "https:" : "http:";
   const rawHost = loc.hostname || "localhost";
-  const host =
-    rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
   return `${protocol}//${host}:${lanPort}/`;
 }
 
