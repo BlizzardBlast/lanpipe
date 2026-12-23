@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
 ### Added
 - **Foundation & Security (M0):** CLI parsing with `clap`, smart LAN interface ranking (`if-addrs`), `stderr`-only UTF-8 QR rendering (`qr2term`), 256-bit `OsRng` capability tokens exchanged for HMAC-SHA256 `HttpOnly; SameSite=Lax` cookies, `Origin` / `--read-only` guards, `/api/session`, graceful shutdown watchdogs (`--ttl`, `--idle`, `--once`), and strict `stdout`/`stderr` separation.
 - **Embedded SPA, Downloads & Scratchpad (M1):** Zero-external-asset Preact + TypeScript + Vite SPA embedded via `rust-embed` (`.br`/`.gz` + `ETag` `304`), HTTP `Range` (`206`/`416`) file downloads, streaming directory ZIP archives (`async_zip`), and volatile WebSocket Scratchpad with plain-HTTP clipboard fallback.
@@ -25,7 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Per-IP `/join` failure throttle (`10` failures / `60 s`, branded HTML `429` with `Retry-After`).
 - Received drop-zone files are always served as `application/octet-stream`.
 - Ephemeral TLS private key is zeroized on drop and redacted from `Debug`.
-
 - Per-port `OriginPolicy` isolation prevents `--proxy` listeners from sending cross-port `Origin` requests or `/ws` connections to the Workspace listener (`F-1`).
 - Separate `download_permits` pool (`8`) and `60 s` stalled-consumer timeouts on file and streaming ZIP downloads (`F-2`).
 - Bounded concurrent `/ws` initial backlog/scratchpad sync (`ws_sync_permits = 4`) to prevent reconnect-burst RSS spikes (`F-3`).
@@ -49,3 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2 GiB streaming download + 2 GiB `tus` upload RSS: idle `8.04 MiB`, peak `11.42 MiB` (`NFR-1 <= 60 MiB`)
 - Loopback throughput: download `520.4 MiB/s`, disk-synced `tus` upload `91.8 MiB/s`
 - Embedded SPA bundle size: `25.31 kB` gzipped (`< 100 KiB`)
+
+[Unreleased]: https://github.com/BlizzardBlast/lanpipe/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/BlizzardBlast/lanpipe/releases/tag/v0.1.0
