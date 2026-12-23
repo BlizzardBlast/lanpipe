@@ -15,7 +15,9 @@ use crate::scratchpad::{ScratchItem, ScratchpadStore};
 use crate::transfer::{ReceivedFileRecord, RecvGate, ResourceRegistry, UploadManager};
 
 pub const MAX_CONCURRENT_TRANSFERS: usize = 8;
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 8;
 pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 64;
+pub const MAX_CONCURRENT_WS_SYNCS: usize = 4;
 pub const EVENTS_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,7 +68,9 @@ pub struct AppState {
     pub proxies: RwLock<Vec<ProxyStatus>>,
     pub events: broadcast::Sender<ServerEvent>,
     pub transfer_permits: Arc<Semaphore>,
+    pub download_permits: Arc<Semaphore>,
     pub ws_permits: Arc<Semaphore>,
+    pub ws_sync_permits: Arc<Semaphore>,
     pub join_limiter: JoinFailureLimiter,
     pub lifecycle: LifecycleCoordinator,
 }
@@ -128,7 +132,9 @@ impl AppState {
             proxies: RwLock::new(Vec::new()),
             events,
             transfer_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS)),
+            download_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             ws_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
+            ws_sync_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_SYNCS)),
             join_limiter: JoinFailureLimiter::default(),
             lifecycle,
         }))

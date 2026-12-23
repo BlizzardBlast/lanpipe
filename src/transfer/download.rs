@@ -11,15 +11,15 @@ use futures_util::Stream;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::OwnedSemaphorePermit;
-use tokio_util::io::ReaderStream;
+use tokio::sync::mpsc;
 
 use crate::error::AppError;
-use crate::lifecycle::{ActiveTransferGuard, LifecycleCoordinator, ShutdownReason};
+use crate::lifecycle::{LifecycleCoordinator, ShutdownReason};
 use crate::state::AppState;
 use crate::transfer::registry::ResourceEntry;
 
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const DOWNLOAD_CHANNEL_CAPACITY: usize = 4;
 
 /// RFC 5987 `attr-char` encoding set (encodes everything outside RFC 5987 safe token chars).
 const RFC5987_ENCODE_SET: &AsciiSet = &CONTROLS
@@ -206,10 +206,10 @@ pub async fn serve_file(
         return Ok(resp);
     }
 
-    let permit = Arc::clone(&state.transfer_permits)
+    let permit = Arc::clone(&state.download_permits)
         .acquire_owned()
         .await
-        .map_err(|_| AppError::Internal("transfer semaphore closed".to_owned()))?;
+        .map_err(|_| AppError::Internal("download semaphore closed".to_owned()))?;
     let transfer_guard = state.lifecycle.begin_transfer();
 
     let mut file = File::open(&entry.canonical_path)
@@ -221,11 +221,40 @@ pub async fn serve_file(
             .map_err(|e| AppError::Internal(format!("file seek failed: {e}")))?;
     }
 
-    let reader = ReaderStream::with_capacity(file.take(slice_len), STREAM_CHUNK_SIZE);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(DOWNLOAD_CHANNEL_CAPACITY);
+    let stall_timeout = state.config.body_read_timeout;
+    let producer_lifecycle = state.lifecycle.clone();
+    state.lifecycle.tracker().spawn(async move {
+        let _permit = permit;
+        let _transfer_guard = transfer_guard;
+
+        let mut remaining = slice_len;
+        let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(STREAM_CHUNK_SIZE as u64))
+                .unwrap_or(STREAM_CHUNK_SIZE);
+            match file.read(&mut buf[..want]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    remaining = remaining.saturating_sub(n as u64);
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    match tokio::time::timeout(stall_timeout, tx.send(Ok(chunk))).await {
+                        Ok(Ok(())) => {
+                            producer_lifecycle.touch_activity();
+                        }
+                        Ok(Err(_)) | Err(_) => break,
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.try_send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+
     let stream = GuardedDownloadStream {
-        inner: reader,
-        _permit: permit,
-        _transfer_guard: transfer_guard,
+        rx,
         lifecycle: state.lifecycle.clone(),
         expected_len: slice_len,
         bytes_sent: 0,
@@ -251,10 +280,8 @@ pub async fn serve_file(
     Ok(resp)
 }
 
-struct GuardedDownloadStream<S> {
-    inner: S,
-    _permit: OwnedSemaphorePermit,
-    _transfer_guard: ActiveTransferGuard,
+struct GuardedDownloadStream {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
     lifecycle: LifecycleCoordinator,
     expected_len: u64,
     bytes_sent: u64,
@@ -262,7 +289,7 @@ struct GuardedDownloadStream<S> {
     completed: bool,
 }
 
-impl<S> GuardedDownloadStream<S> {
+impl GuardedDownloadStream {
     fn mark_completed(&mut self) {
         if !self.completed {
             self.completed = true;
@@ -274,7 +301,7 @@ impl<S> GuardedDownloadStream<S> {
     }
 }
 
-impl<S> Drop for GuardedDownloadStream<S> {
+impl Drop for GuardedDownloadStream {
     fn drop(&mut self) {
         if self.expected_len == 0 {
             self.mark_completed();
@@ -282,15 +309,12 @@ impl<S> Drop for GuardedDownloadStream<S> {
     }
 }
 
-impl<S> Stream for GuardedDownloadStream<S>
-where
-    S: Stream<Item = Result<Bytes, std::io::Error>> + Unpin,
-{
+impl Stream for GuardedDownloadStream {
     type Item = Result<Bytes, std::io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
-        match Pin::new(&mut this.inner).poll_next(cx) {
+        match this.rx.poll_recv(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 this.lifecycle.touch_activity();
                 this.bytes_sent = this.bytes_sent.saturating_add(chunk.len() as u64);

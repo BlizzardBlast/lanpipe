@@ -256,9 +256,6 @@ pub async fn ws_upgrade(
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: PeerInfo) {
-    // Subscribe BEFORE snapshotting so no live events are missed between sync and stream.
-    let mut events_rx = state.events.subscribe();
-    let (pipe_backlog, mut pipe_ws) = PipeWsState::init(state.pipe.as_ref());
     let cancel = state.lifecycle.cancel_token();
     let (mut sender, mut receiver) = socket.split();
 
@@ -278,6 +275,19 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
     {
         return;
     }
+
+    // Bound concurrent initial backlog/scratchpad serialization to avoid RSS spikes (`F-3`).
+    let sync_permit = tokio::select! {
+        () = cancel.cancelled() => return,
+        res = state.ws_sync_permits.acquire() => match res {
+            Ok(permit) => permit,
+            Err(_) => return,
+        }
+    };
+
+    // Subscribe BEFORE snapshotting so no live events are missed between sync and stream.
+    let mut events_rx = state.events.subscribe();
+    let (pipe_backlog, mut pipe_ws) = PipeWsState::init(state.pipe.as_ref());
 
     let mut synced_ids: HashSet<String> = HashSet::new();
     if let Some(ref pad) = state.scratchpad {
@@ -305,6 +315,7 @@ async fn handle_ws_connection(socket: WebSocket, state: Arc<AppState>, peer: Pee
     {
         return;
     }
+    drop(sync_permit);
 
     loop {
         tokio::select! {
