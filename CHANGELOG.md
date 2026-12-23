@@ -26,7 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Received drop-zone files are always served as `application/octet-stream`.
 - Ephemeral TLS private key is zeroized on drop and redacted from `Debug`.
 
+- Per-port `OriginPolicy` isolation prevents `--proxy` listeners from sending cross-port `Origin` requests or `/ws` connections to the Workspace listener (`F-1`).
+- Separate `download_permits` pool (`8`) and `60 s` stalled-consumer timeouts on file and streaming ZIP downloads (`F-2`).
+- Bounded concurrent `/ws` initial backlog/scratchpad sync (`ws_sync_permits = 4`) to prevent reconnect-burst RSS spikes (`F-3`).
+- Stored cookie HMAC key in `Zeroizing<[u8; 32]>` so it is wiped on drop (`F-4`); made `PeerStore` eviction/insertion atomic under one lock (`F-6`).
+- Bounded client `files.received` list (`1000`, dedup by `id`) and added runtime validation on inbound WebSocket JSON frames (`F-5`).
+
 ### Changed
+- Removed unmaintained `humantime` dependency (`RUSTSEC-2026-0542`) in favor of a built-in `parse_human_duration` parser (`ns`/`us`/`ms`/`s`/`m`/`h`/`d`).
+- Added `[profile.dev] debug = "line-tables-only"` to drastically reduce `target/debug` disk footprint and avoid Windows pagefile exhaustion.
+- Added Biome (`web/biome.json`) linting and formatting (`npm run lint`, `npm run format`, `npm run check`) wired into CI.
+- Extracted `web/src/api/tusStorage.ts` and `web/src/components/UploadQueueSection.tsx`; disabled download buttons when the session is closed; added `role="alert"` on upload errors and a Cancel button during `RecvView` uploads.
 - Split `transfer/tus.rs` into `upload_manager.rs` (session/quota/eviction state with encapsulated accessors) and `conflict.rs` (conflict resolution and rename candidates); split `tui/mod.rs` into `snapshot.rs` and `render.rs`.
 - Extracted `useWorkspaceSession`, `useUploadQueue`, `useTheme`, and `useCountdown` hooks plus `scratchpad`/`tabs` utilities and shared icons from `App.tsx`; cached virtualized log row heights in the Logs view.
 - Deduplicated panic payload extraction across Workspace and Proxy panic handlers.

@@ -75,6 +75,10 @@ Every uploaded `relativePath` MUST pass ALL checks before staging or finalizatio
 * **Untrusted dropped files:** Downloads of received files (`d_` IDs) always use `Content-Type: application/octet-stream` with `Content-Disposition: attachment` and `nosniff`.
 * **Panic isolation:** Panic payloads are logged to host `stderr` only; clients receive the generic `INTERNAL_ERROR` message.
 * **TLS key hygiene:** The ephemeral `--tls` private key PEM is held in `Zeroizing<Vec<u8>>` and redacted from `Debug` output.
+* **Per-port `OriginPolicy` isolation:** Each listener validates `Origin` strictly against its own port (`OriginPolicy::for_port(lan_port)` for `--proxy` listeners, workspace port only for Workspace/API/WS), preventing a compromised proxied dev app on `:49153` from making cross-port requests or opening `/ws` against the Workspace on `:49152`.
+* **Download permit isolation & stall timeouts:** Downloads (`GET /api/files/{id}` and folder `.zip` streams) use a dedicated `download_permits` pool (`8`) separate from upload/`recv` `transfer_permits` (`8`), and time out stalled consumers via `body_read_timeout` (`60 s`), preventing stalled downloads from starving uploads or blocking `--idle` shutdown.
+* **Bounded WebSocket initial sync:** At most `4` `/ws` connections serialize initial `ScratchpadSync` / `PipeBacklog` snapshots concurrently (`ws_sync_permits`), preventing burst RSS spikes on reconnect storms.
+* **HMAC key zeroization:** The session cookie HMAC-SHA256 signing key is stored directly in `Zeroizing<[u8; 32]>` and wiped on drop; `PeerStore` mutates atomically under a single write lock.
 * **Proxy read-only boundary:** `--read-only` restricts lanpipe's own mutation APIs; it intentionally does not apply to proxied `--proxy` apps, whose upstream dev servers own their mutation semantics.
 
 ## 5. HTTP Security Response Headers
