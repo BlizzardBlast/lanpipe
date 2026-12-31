@@ -35,44 +35,59 @@ With one terminal command, `lanpipe` spawns an ephemeral, capability-secured loc
 
 ---
 
+## Install
+
+No Rust, Node.js, or build step required. Both installers download the latest prebuilt release binary and verify it against `SHA256SUMS.txt`.
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/BlizzardBlast/lanpipe/main/install.ps1 | iex
+```
+
+**macOS (Apple Silicon) & Linux (`x86_64`):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BlizzardBlast/lanpipe/main/install.sh | sh
+```
+
+**Manual download:** Grab the archive for your platform from [GitHub Releases](https://github.com/BlizzardBlast/lanpipe/releases/latest), extract it, and run `lanpipe.exe` (Windows) or `lanpipe` (macOS/Linux).
+
+> Both installers support `LANPIPE_VERSION` (e.g. `0.1.0`) and `LANPIPE_INSTALL_DIR` overrides. On Windows, you can also pass `-Version`, `-InstallDir`, or `-NoModifyPath` (`LANPIPE_NO_MODIFY_PATH=1`).
+
+---
+
 ## Quick Start
 
 > **Status:** All planned engineering milestones (**M0–M5**) are complete and passing CI on Linux, macOS, and Windows.
 
-### Prerequisites
-
-* Rust toolchain `1.88.0` or newer (Edition 2024)
-* Node.js `20+` and npm (to build the embedded `web/` SPA, or pass `--features dev-no-web` for backend-only compilation)
-
-### Build & Run
-
 ```bash
-# 1. Build the embedded SPA once
-cd web && npm ci && npm run build && cd ..
+# Start a scratchpad room + QR code (prints URL strictly to stderr)
+lanpipe
 
-# 2. Share files or folders (prints QR code & join URL strictly to stderr)
-cargo run -- ./report.pdf ./project-folder --ttl 15m
+# Share files or folders
+lanpipe ./report.pdf ./project-folder --ttl 15m
 
 # Receive resumable file/folder uploads into a directory with a quota
-cargo run -- --drop ./inbox --max-upload-size 2GB
+lanpipe --drop ./inbox --max-upload-size 2GB
 
 # Stream live CLI logs to LAN browsers (ANSI colors, search, lag recovery)
-npm run dev 2>&1 | cargo run -- --ttl 30m
+npm run dev 2>&1 | lanpipe --ttl 30m
 
 # Reverse pipe: receive one browser upload directly to host stdout
-cargo run -- recv > received.bin
+lanpipe recv > received.bin
 
 # Authenticated localhost previews with ephemeral TLS & mDNS
-cargo run -- --proxy web=5173 --proxy api=8080 --tls --mdns
+lanpipe --proxy web=5173 --proxy api=8080 --tls --mdns
 
 # Interactive live terminal dashboard (stderr/tty)
-cargo run -- --tui --drop ./inbox
+lanpipe --tui --drop ./inbox
 
 # Scratchpad-only room with read-only lock and no QR
-cargo run -- --read-only --bind 127.0.0.1 --port 8080 --no-qr
+lanpipe --read-only --bind 127.0.0.1 --port 8080 --no-qr
 
 # Script-friendly quiet mode (emits only the join URL to stderr)
-cargo run -- --quiet --ttl 5m
+lanpipe --quiet --ttl 5m
 ```
 
 ### Key CLI Flags
@@ -133,6 +148,8 @@ lanpipe/
 ├── CHANGELOG.md              # Release history and unreleased changes
 ├── Cargo.toml                # Rust crate manifest (Edition 2024, MSRV 1.88)
 ├── build.rs                  # Verifies web/dist/index.html (respects dev-no-web feature)
+├── install.ps1               # Windows one-line installer (SHA-256 verified)
+├── install.sh                # macOS/Linux one-line installer (SHA-256 verified)
 ├── CONTRIBUTING.md           # Contribution workflow & standards
 ├── LICENSE                   # MIT License
 ├── SECURITY.md               # Security policy & threat posture
@@ -184,6 +201,20 @@ Full design specifications live in [`docs/`](docs/README.md) and [`AGENTS.md`](A
 ---
 
 ## Development & Verification
+
+### Build & Install from Source
+
+Requires Rust `1.88.0+` (Edition 2024) and Node.js `20+` with npm (or pass `--features dev-no-web` for backend-only compilation):
+
+```bash
+# 1. Build the embedded SPA once
+npm --prefix web ci && npm --prefix web run build
+
+# 2. Install the release binary onto your PATH (~/.cargo/bin)
+cargo install --path . --locked
+```
+
+### Verification Gates
 
 Before opening or updating a pull request, run all verification gates:
 

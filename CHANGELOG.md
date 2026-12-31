@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- One-line release installers (`install.ps1` for Windows PowerShell and `install.sh` for macOS/Linux) with `SHA256SUMS.txt` verification and `LANPIPE_VERSION` / `LANPIPE_INSTALL_DIR` overrides.
+- `Cargo.toml` `include` manifest (bundling prebuilt `web/dist/**`) and `[package.metadata.binstall]` metadata for future crates.io / `cargo-binstall` publishing.
+- Install-first `README.md` onboarding leading with prebuilt binaries and `lanpipe` commands instead of `cargo run`.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

@@ -10,6 +10,23 @@ readme = "README.md"
 repository = "https://github.com/BlizzardBlast/lanpipe"
 keywords = ["lan", "cli", "file-transfer", "qr", "proxy"]
 categories = ["command-line-utilities", "network-programming"]
+include = [
+    "/src/**",
+    "/build.rs",
+    "/web/dist/**",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [features]
 default = []
