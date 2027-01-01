@@ -17,7 +17,7 @@
     "build": "vite build"
   },
   "dependencies": {
-    "preact": "^10.26.4"
+    "preact": "^11.3.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",
