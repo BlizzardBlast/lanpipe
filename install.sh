@@ -183,7 +183,7 @@ case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*|*":${INSTALL_DIR}/:"*)
         ;;
     *)
-        ESCAPED_DIR="$(printf '%s' "${INSTALL_DIR}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g')"
+        ESCAPED_DIR="$(printf '%s' "${INSTALL_DIR}" | sed -e 's/\\/\\\\/g' -e 's/[`"$]/\\&/g')"
         echo "Note: ${INSTALL_DIR} is not in your PATH."
         echo "Add it to your shell profile (~/.zshrc or ~/.bashrc):"
         echo "  export PATH=\"${ESCAPED_DIR}:\$PATH\""
