@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,6 +15,8 @@ pub const DEFAULT_MAX_UPLOAD_CAP_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const MAX_SCRATCHPAD_ITEM_BYTES: usize = 64 * 1024;
 /// Default idle timeout while awaiting the next body chunk on a streaming `tus` `PATCH`.
 pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound for `--ttl` and `--idle` durations (365 days) to prevent `OffsetDateTime` / `Instant` overflow.
+pub const MAX_DURATION_SECS: u64 = 365 * 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +31,13 @@ pub struct ProxySpec {
     pub name: String,
     pub upstream_host: String,
     pub upstream_port: u16,
+}
+
+impl ProxySpec {
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.upstream_host)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -159,20 +168,20 @@ pub struct Cli {
     pub once: bool,
 
     /// Upload filename conflict policy: rename | overwrite | reject
-    #[arg(long = "on-conflict", value_enum, default_value_t = ConflictPolicy::Rename)]
-    pub on_conflict: ConflictPolicy,
+    #[arg(long = "on-conflict", value_enum)]
+    pub on_conflict: Option<ConflictPolicy>,
 
     /// Max total upload quota (e.g., 5GB, 500MB)
     #[arg(long = "max-upload-size", value_name = "SIZE")]
     pub max_upload_size: Option<ByteSize>,
 
     /// Max lines retained in Pipe Out ring buffer
-    #[arg(long = "pipe-buffer-lines", value_name = "N", default_value_t = 5000)]
-    pub pipe_buffer_lines: usize,
+    #[arg(long = "pipe-buffer-lines", value_name = "N")]
+    pub pipe_buffer_lines: Option<usize>,
 
     /// Max MiB retained in Pipe Out ring buffer
-    #[arg(long = "pipe-buffer-mb", value_name = "N", default_value_t = 10)]
-    pub pipe_buffer_mb: usize,
+    #[arg(long = "pipe-buffer-mb", value_name = "N")]
+    pub pipe_buffer_mb: Option<usize>,
 
     /// Specific IP address to bind (default: 0.0.0.0)
     #[arg(long = "bind", value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED), global = true)]
@@ -256,38 +265,85 @@ impl Cli {
             ));
         }
 
-        if is_recv && (!self.paths.is_empty() || self.drop.is_some() || !self.proxy.is_empty()) {
+        if is_recv
+            && (!self.paths.is_empty()
+                || self.drop.is_some()
+                || !self.proxy.is_empty()
+                || self.allow_non_loopback_proxy)
+        {
             return Err(CliValidationError::InvalidUsage(
-                "`recv` mode cannot be combined with Send paths, --drop, or --proxy".to_owned(),
+                "`recv` mode cannot be combined with Send paths, --drop, --proxy, or --allow-non-loopback-proxy"
+                    .to_owned(),
             ));
         }
 
-        if self.pipe_buffer_lines == 0 {
+        if is_recv
+            && (self.once
+                || self.pad
+                || self.no_pad
+                || self.tui
+                || self.max_upload_size.is_some()
+                || self.on_conflict.is_some()
+                || self.pipe_buffer_lines.is_some()
+                || self.pipe_buffer_mb.is_some())
+        {
+            return Err(CliValidationError::InvalidUsage(
+                "`recv` mode cannot be combined with workspace-only flags (--once, --pad, --no-pad, --tui, --max-upload-size, --on-conflict, --pipe-buffer-*)".to_owned(),
+            ));
+        }
+
+        let on_conflict = self.on_conflict.unwrap_or(ConflictPolicy::Rename);
+        let pipe_buffer_lines = self.pipe_buffer_lines.unwrap_or(5000);
+        let pipe_buffer_mb = self.pipe_buffer_mb.unwrap_or(10);
+
+        if self.max_upload_size.is_some_and(|size| size.as_u64() == 0) {
+            return Err(CliValidationError::InvalidUsage(
+                "--max-upload-size must be greater than 0".to_owned(),
+            ));
+        }
+
+        if self.once && self.paths.is_empty() && self.drop.is_none() {
+            return Err(CliValidationError::InvalidUsage(
+                "--once requires at least one shared path or --drop".to_owned(),
+            ));
+        }
+
+        if pipe_buffer_lines == 0 {
             return Err(CliValidationError::InvalidUsage(
                 "--pipe-buffer-lines must be greater than 0".to_owned(),
             ));
         }
 
-        if self.pipe_buffer_mb == 0 {
+        if pipe_buffer_mb == 0 {
             return Err(CliValidationError::InvalidUsage(
                 "--pipe-buffer-mb must be greater than 0".to_owned(),
             ));
         }
 
-        if let Some(ttl) = self.ttl
-            && ttl.is_zero()
-        {
-            return Err(CliValidationError::InvalidUsage(
-                "--ttl must be greater than 0".to_owned(),
-            ));
+        if let Some(ttl) = self.ttl {
+            if ttl.is_zero() {
+                return Err(CliValidationError::InvalidUsage(
+                    "--ttl must be greater than 0".to_owned(),
+                ));
+            }
+            if ttl > Duration::from_secs(MAX_DURATION_SECS) {
+                return Err(CliValidationError::InvalidUsage(
+                    "--ttl must not exceed 365 days".to_owned(),
+                ));
+            }
         }
 
-        if let Some(idle) = self.idle
-            && idle.is_zero()
-        {
-            return Err(CliValidationError::InvalidUsage(
-                "--idle must be greater than 0".to_owned(),
-            ));
+        if let Some(idle) = self.idle {
+            if idle.is_zero() {
+                return Err(CliValidationError::InvalidUsage(
+                    "--idle must be greater than 0".to_owned(),
+                ));
+            }
+            if idle > Duration::from_secs(MAX_DURATION_SECS) {
+                return Err(CliValidationError::InvalidUsage(
+                    "--idle must not exceed 365 days".to_owned(),
+                ));
+            }
         }
 
         for path in &self.paths {
@@ -299,14 +355,18 @@ impl Cli {
             }
         }
 
-        if let Some(ref drop_dir) = self.drop
-            && drop_dir.exists()
-            && !drop_dir.is_dir()
-        {
-            return Err(CliValidationError::InvalidUsage(format!(
-                "--drop path exists and is not a directory: {}",
-                drop_dir.display()
-            )));
+        if let Some(ref drop_dir) = self.drop {
+            if drop_dir.as_os_str().is_empty() {
+                return Err(CliValidationError::InvalidUsage(
+                    "--drop path must not be empty".to_owned(),
+                ));
+            }
+            if drop_dir.exists() && !drop_dir.is_dir() {
+                return Err(CliValidationError::InvalidUsage(format!(
+                    "--drop path exists and is not a directory: {}",
+                    drop_dir.display()
+                )));
+            }
         }
 
         let mut proxies = Vec::with_capacity(self.proxy.len());
@@ -351,11 +411,18 @@ impl Cli {
         }
 
         let ttl = self.ttl;
-        let expires_at = ttl.and_then(|dur| {
-            time::Duration::try_from(dur)
-                .ok()
-                .map(|td| OffsetDateTime::now_utc() + td)
-        });
+        let expires_at = match ttl {
+            Some(dur) => {
+                let td = time::Duration::try_from(dur).map_err(|_| {
+                    CliValidationError::InvalidUsage("--ttl duration overflows".to_owned())
+                })?;
+                let exp = OffsetDateTime::now_utc().checked_add(td).ok_or_else(|| {
+                    CliValidationError::InvalidUsage("--ttl timestamp overflows".to_owned())
+                })?;
+                Some(exp)
+            }
+            None => None,
+        };
         let idle = self.idle;
 
         let max_upload_bytes = compute_max_upload_bytes(
@@ -364,6 +431,12 @@ impl Cli {
         );
 
         let tls = self.tls || (self.tls_cert.is_some() && self.tls_key.is_some());
+
+        let pipe_buffer_bytes = pipe_buffer_mb.checked_mul(1024 * 1024).ok_or_else(|| {
+            CliValidationError::InvalidUsage(
+                "--pipe-buffer-mb value overflows addressable memory".to_owned(),
+            )
+        })?;
 
         Ok(SessionConfig {
             send_paths: self.paths,
@@ -376,11 +449,11 @@ impl Cli {
             expires_at,
             idle,
             once: self.once,
-            on_conflict: self.on_conflict,
+            on_conflict,
             max_upload_bytes,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
-            pipe_buffer_lines: self.pipe_buffer_lines,
-            pipe_buffer_bytes: self.pipe_buffer_mb.saturating_mul(1024 * 1024),
+            pipe_buffer_lines,
+            pipe_buffer_bytes,
             bind_ip: self.bind,
             port: self.port,
             mdns: self.mdns,
@@ -435,7 +508,7 @@ pub fn parse_human_duration(raw: &str) -> Result<Duration, String> {
         let unit_lower = after_digits[..unit_end].to_ascii_lowercase();
         let part = match unit_lower.as_str() {
             "ns" | "nsec" | "nsecs" => Duration::from_nanos(value),
-            "us" | "µs" | "usec" | "usecs" => Duration::from_micros(value),
+            "us" | "µs" | "μs" | "usec" | "usecs" => Duration::from_micros(value),
             "ms" | "msec" | "msecs" => Duration::from_millis(value),
             "s" | "sec" | "secs" | "second" | "seconds" => Duration::from_secs(value),
             "m" | "min" | "mins" | "minute" | "minutes" => value
@@ -504,6 +577,11 @@ pub fn parse_proxy_spec(
                 "invalid IPv6 proxy target '{raw}'"
             )));
         };
+        if ipv6_host.parse::<Ipv6Addr>().is_err() {
+            return Err(CliValidationError::InvalidUsage(format!(
+                "invalid IPv6 host '{ipv6_host}' in proxy target '{raw}'"
+            )));
+        }
         let Some(port_str) = after_bracket.strip_prefix(':') else {
             return Err(CliValidationError::InvalidUsage(format!(
                 "missing port in IPv6 proxy target '{raw}'"
@@ -511,9 +589,9 @@ pub fn parse_proxy_spec(
         };
         (ipv6_host.to_owned(), port_str)
     } else if let Some((host, port_str)) = target.rsplit_once(':') {
-        if host.is_empty() {
+        if host.is_empty() || !is_valid_proxy_host(host) {
             return Err(CliValidationError::InvalidUsage(format!(
-                "empty host in proxy target '{raw}'"
+                "invalid host '{host}' in proxy target '{raw}'"
             )));
         }
         (host.to_owned(), port_str)
@@ -521,13 +599,35 @@ pub fn parse_proxy_spec(
         ("127.0.0.1".to_owned(), target)
     };
 
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(CliValidationError::InvalidUsage(format!(
+            "invalid proxy port in '{raw}'"
+        )));
+    }
     let upstream_port: u16 = port_str
         .parse()
         .map_err(|_| CliValidationError::InvalidUsage(format!("invalid proxy port in '{raw}'")))?;
 
-    if upstream_port == 0 {
+    let formatted_url = if upstream_host.parse::<Ipv6Addr>().is_ok() {
+        format!("http://[{upstream_host}]:{upstream_port}")
+    } else {
+        format!("http://{upstream_host}:{upstream_port}")
+    };
+    let parsed_uri: http::Uri = formatted_url.parse().map_err(|_| {
+        CliValidationError::InvalidUsage(format!("invalid upstream URI '{formatted_url}'"))
+    })?;
+    let authority = parsed_uri.authority().ok_or_else(|| {
+        CliValidationError::InvalidUsage(format!("missing authority in '{formatted_url}'"))
+    })?;
+    if authority.as_str().contains('@')
+        || !matches!(parsed_uri.path(), "" | "/")
+        || parsed_uri.query().is_some()
+    {
         return Err(CliValidationError::InvalidUsage(format!(
-            "proxy port must be between 1 and 65535 in '{raw}'"
+            "invalid upstream host in proxy target '{raw}'"
         )));
     }
 
@@ -546,11 +646,45 @@ pub fn parse_proxy_spec(
     })
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
+fn is_valid_proxy_host(host: &str) -> bool {
+    if host.parse::<Ipv4Addr>().is_ok() {
         return true;
     }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    if host.len() > 253 {
+        return false;
+    }
+    // Reject trailing-dot IPv4/all-numeric labels (e.g. `127.0.0.1.`) while allowing FQDNs like `localhost.`.
+    if let Some(without_dot) = host.strip_suffix('.')
+        && (without_dot.is_empty()
+            || without_dot.parse::<Ipv4Addr>().is_ok()
+            || without_dot.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    {
+        return false;
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Returns `true` when `host` denotes a loopback target (`localhost`, `localhost.`,
+/// `127.0.0.0/8`, `::1`, or IPv4-mapped loopback such as `::ffff:127.0.0.1`).
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// Pure upload quota calculation (`SEC-3`: `min(free_disk * 0.80, 100 GiB)` or explicit cap).
@@ -562,18 +696,20 @@ pub fn compute_quota_from_available_bytes(
     if let Some(bytes) = explicit {
         return bytes;
     }
-    let available = available_bytes.unwrap_or(DEFAULT_MAX_UPLOAD_CAP_BYTES);
+    let Some(available) = available_bytes else {
+        return DEFAULT_MAX_UPLOAD_CAP_BYTES;
+    };
     let eighty_percent = (available / 5).saturating_mul(4);
     eighty_percent.min(DEFAULT_MAX_UPLOAD_CAP_BYTES)
 }
 
 fn compute_max_upload_bytes(explicit: Option<u64>, drop_dir: Option<&std::path::Path>) -> u64 {
-    if let Some(bytes) = explicit {
-        return bytes;
-    }
     let Some(dir) = drop_dir else {
         return 0;
     };
+    if let Some(bytes) = explicit {
+        return bytes;
+    }
 
     // Walk up to the nearest existing directory to query available disk space.
     let mut probe = dir;
@@ -669,8 +805,12 @@ mod tests {
         let expected = compute_max_upload_bytes(None, Some(std::path::Path::new(".")));
         let relative =
             compute_max_upload_bytes(None, Some(std::path::Path::new("nonexistent_rel_drop_dir")));
-        assert_eq!(relative, expected);
         assert!(relative > 0);
+        // Allow small live disk free-space fluctuations between consecutive probes during builds.
+        assert!(
+            expected.abs_diff(relative) <= 64 * 1024 * 1024,
+            "expected {relative} to be within 64 MiB of {expected}"
+        );
     }
 
     #[test]

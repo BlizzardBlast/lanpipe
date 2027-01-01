@@ -2,9 +2,12 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use axum_server::tls_rustls::RustlsConfig;
-use rcgen::{CertificateParams, DnType, KeyPair};
+use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
 
@@ -65,6 +68,9 @@ pub fn generate_ephemeral_self_signed_pem(
     params
         .distinguished_name
         .push(DnType::CommonName, "lanpipe ephemeral local");
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
     let now = OffsetDateTime::now_utc();
     let not_before = now - EPHEMERAL_CERT_CLOCK_SKEW;
@@ -100,30 +106,56 @@ pub async fn build_tls_config(
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    if let (Some(cert_path), Some(key_path)) = (&config.tls_cert, &config.tls_key) {
-        let rustls_config = RustlsConfig::from_pem_file(cert_path, key_path)
-            .await
-            .map_err(|err| {
-                io::Error::new(
-                    err.kind(),
-                    format!(
-                        "failed to load TLS cert/key ({}, {}): {err}",
-                        cert_path.display(),
-                        key_path.display()
-                    ),
-                )
-            })?;
-        return Ok(Some(rustls_config));
+    match (&config.tls_cert, &config.tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let rustls_config = RustlsConfig::from_pem_file(cert_path, key_path)
+                .await
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to load TLS cert/key ({}, {}): {err}",
+                            cert_path.display(),
+                            key_path.display()
+                        ),
+                    )
+                })?;
+            return Ok(Some(rustls_config));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "both tls_cert and tls_key must be provided together",
+            ));
+        }
+        (None, None) => {}
     }
 
-    let generated = generate_ephemeral_self_signed_pem(candidate_ips, mdns_host)?;
-    let rustls_config =
-        RustlsConfig::from_pem(generated.cert_pem.clone(), generated.key_pem.to_vec())
-            .await
-            .map_err(|err| {
-                io::Error::other(format!("failed to load generated TLS config: {err}"))
-            })?;
-    Ok(Some(rustls_config))
+    let ips_owned = candidate_ips.to_vec();
+    let mdns_owned = mdns_host.map(str::to_owned);
+    let generated = tokio::task::spawn_blocking(move || {
+        generate_ephemeral_self_signed_pem(&ips_owned, mdns_owned.as_deref())
+    })
+    .await
+    .map_err(|err| io::Error::other(format!("TLS generation task failed: {err}")))??;
+
+    // Parse key directly from `Zeroizing<Vec<u8>>` slice to avoid an un-zeroized heap copy.
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&generated.cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| io::Error::other(format!("failed to parse generated TLS cert: {err}")))?;
+    let key = PrivateKeyDer::from_pem_slice(generated.key_pem.as_slice())
+        .map_err(|err| io::Error::other(format!("failed to parse generated TLS key: {err}")))?;
+
+    let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| io::Error::other(format!("failed to set TLS protocol versions: {err}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|err| io::Error::other(format!("failed to build TLS server config: {err}")))?;
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Some(RustlsConfig::from_config(Arc::new(server_config))))
 }
 
 #[cfg(test)]

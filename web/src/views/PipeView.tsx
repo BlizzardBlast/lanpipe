@@ -1,5 +1,5 @@
 import type { JSX } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { AnsiStyle } from "../utils/ansi";
 import {
   filterPipeEntries,
@@ -8,58 +8,73 @@ import {
   type PipeLogState,
 } from "../utils/pipeLog";
 
-export interface PipeViewProps {
+interface PipeViewProps {
   logState: PipeLogState;
   sessionClosed: boolean;
 }
 
 const ROW_HEIGHT_PX = 22;
-const LAG_ROW_HEIGHT_PX = 34;
+const LAG_ROW_HEIGHT_PX = 42;
+const VIEWPORT_PADDING_Y_PX = 16;
 const OVERSCAN_ROWS = 12;
-const FALLBACK_VIEWPORT_HEIGHT = 600;
 const FALLBACK_VIEWPORT_WIDTH = 720;
+const FALLBACK_VIEWPORT_HEIGHT = 420;
+const SEARCH_DEBOUNCE_MS = 120;
+const BLOB_REVOKE_DELAY_MS = 30_000;
 
 function ansiStyleToCss(style: AnsiStyle): JSX.CSSProperties | undefined {
-  const hasAny =
-    style.fg !== undefined ||
-    style.bg !== undefined ||
-    style.bold ||
-    style.dim ||
-    style.italic ||
-    style.underline ||
-    style.inverse;
-  if (!hasAny) return undefined;
-
-  const css: JSX.CSSProperties = {};
-  const fg = style.inverse ? (style.bg ?? "var(--pipe-bg)") : style.fg;
-  const bg = style.inverse ? (style.fg ?? "var(--pipe-fg)") : style.bg;
-
-  if (fg) css.color = fg;
-  if (bg) css.backgroundColor = bg;
-  if (style.bold) css.fontWeight = "700";
-  if (style.dim) css.opacity = "0.7";
-  if (style.italic) css.fontStyle = "italic";
-  if (style.underline) css.textDecoration = "underline";
-  return css;
+  const out: JSX.CSSProperties = {};
+  let hasAny = false;
+  if (style.inverse) {
+    out.color = style.bg ?? "var(--pipe-bg)";
+    out.backgroundColor = style.fg ?? "var(--pipe-fg)";
+    hasAny = true;
+  } else {
+    if (style.fg) {
+      out.color = style.fg;
+      hasAny = true;
+    }
+    if (style.bg) {
+      out.backgroundColor = style.bg;
+      hasAny = true;
+    }
+  }
+  if (style.bold) {
+    out.fontWeight = 700;
+    hasAny = true;
+  }
+  if (style.dim) {
+    out.opacity = 0.72;
+    hasAny = true;
+  }
+  if (style.italic) {
+    out.fontStyle = "italic";
+    hasAny = true;
+  }
+  if (style.underline) {
+    out.textDecoration = "underline";
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
 }
 
 function estimateRowHeight(entry: PipeLogEntry, wrapLines: boolean, charsPerLine: number): number {
   if (entry.kind === "lag") {
-    return LAG_ROW_HEIGHT_PX;
+    return charsPerLine < 44 ? 60 : LAG_ROW_HEIGHT_PX;
   }
-  if (!wrapLines) {
+  if (!wrapLines || entry.plain.length <= charsPerLine) {
     return ROW_HEIGHT_PX;
   }
-  const lines = Math.max(1, Math.ceil(Math.max(1, entry.plain.length) / charsPerLine));
-  return lines * ROW_HEIGHT_PX;
+  const visualLines = Math.max(1, Math.ceil(entry.plain.length / Math.max(16, charsPerLine)));
+  return visualLines * ROW_HEIGHT_PX;
 }
 
-function findOffsetIndex(offsets: number[], targetPx: number): number {
+function findOffsetIndex(offsets: number[], targetY: number): number {
   let lo = 0;
   let hi = offsets.length - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >>> 1;
-    if (offsets[mid] <= targetPx) {
+    if ((offsets[mid] ?? 0) <= targetY) {
       lo = mid;
     } else {
       hi = mid - 1;
@@ -70,6 +85,7 @@ function findOffsetIndex(offsets: number[], targetPx: number): number {
 
 export function PipeView({ logState, sessionClosed }: PipeViewProps) {
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [useRegex, setUseRegex] = useState(false);
   const [wrapLines, setWrapLines] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -81,12 +97,23 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const programmaticScrollRef = useRef(false);
-  const scrollResetTimerRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
+  const scrollResetRafRef = useRef<number | null>(null);
   const pendingRevokesRef = useRef<Array<{ timer: number; url: string }>>([]);
 
+  useEffect(() => {
+    if (query === "") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedQuery(query), SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
   const filtered = useMemo(
-    () => filterPipeEntries(logState.entries, query, useRegex),
-    [logState.entries, query, useRegex],
+    () => filterPipeEntries(logState.entries, debouncedQuery, useRegex),
+    [logState.entries, debouncedQuery, useRegex],
   );
 
   useEffect(() => {
@@ -120,6 +147,10 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
     result[0] = 0;
     for (let i = 0; i < filtered.entries.length; i += 1) {
       const entry = filtered.entries[i];
+      if (!entry) {
+        result[i + 1] = result[i] ?? 0;
+        continue;
+      }
       const cached = cache.get(entry);
       let rowHeight: number;
       if (cached && cached.wrap === wrapLines && cached.cpl === charsPerLine) {
@@ -128,59 +159,73 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
         rowHeight = estimateRowHeight(entry, wrapLines, charsPerLine);
         cache.set(entry, { wrap: wrapLines, cpl: charsPerLine, h: rowHeight });
       }
-      result[i + 1] = result[i] + rowHeight;
+      result[i + 1] = (result[i] ?? 0) + rowHeight;
     }
     return result;
   }, [filtered.entries, wrapLines, charsPerLine]);
 
   const totalHeight = offsets[offsets.length - 1] ?? 0;
 
-  function clearScheduledScrollReset() {
-    if (scrollResetTimerRef.current !== null) {
-      window.clearTimeout(scrollResetTimerRef.current);
-      scrollResetTimerRef.current = null;
+  const clearScheduledScrollReset = useCallback(() => {
+    if (scrollResetRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollResetRafRef.current);
+      scrollResetRafRef.current = null;
     }
     programmaticScrollRef.current = false;
-  }
+  }, []);
 
-  function scheduleProgrammaticScrollReset() {
-    if (scrollResetTimerRef.current !== null) {
-      window.clearTimeout(scrollResetTimerRef.current);
+  const scheduleProgrammaticScrollReset = useCallback(() => {
+    if (scrollResetRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollResetRafRef.current);
     }
-    scrollResetTimerRef.current = window.setTimeout(() => {
+    scrollResetRafRef.current = window.requestAnimationFrame(() => {
       programmaticScrollRef.current = false;
-      scrollResetTimerRef.current = null;
-    }, 0);
-  }
+      scrollResetRafRef.current = null;
+    });
+  }, []);
 
-  useEffect(
+  useLayoutEffect(
     () => () => {
       clearScheduledScrollReset();
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
       for (const entry of pendingRevokesRef.current) {
         window.clearTimeout(entry.timer);
         URL.revokeObjectURL(entry.url);
       }
       pendingRevokesRef.current = [];
     },
-    [],
+    [clearScheduledScrollReset],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-pin on ring-buffer eviction or search swaps even when totalHeight is unchanged
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || !autoScroll) return;
     programmaticScrollRef.current = true;
-    const nextTop = Math.max(0, Math.max(el.scrollHeight, totalHeight) - el.clientHeight);
+    const viewHeight = el.clientHeight > 0 ? el.clientHeight : viewportSize.height;
+    const nextTop = Math.max(0, Math.max(el.scrollHeight, totalHeight) - viewHeight);
     el.scrollTop = nextTop;
+    lastScrollTopRef.current = el.scrollTop;
     setScrollTop(el.scrollTop);
     scheduleProgrammaticScrollReset();
     return () => {
       clearScheduledScrollReset();
     };
-  }, [autoScroll, filtered.entries, totalHeight, wrapLines]);
+  }, [
+    autoScroll,
+    filtered.entries,
+    totalHeight,
+    viewportSize.height,
+    clearScheduledScrollReset,
+    scheduleProgrammaticScrollReset,
+  ]);
 
   const effectiveHeight = viewportSize.height > 0 ? viewportSize.height : FALLBACK_VIEWPORT_HEIGHT;
   const maxScroll = Math.max(0, totalHeight - effectiveHeight);
-  const clampedScrollTop = Math.min(scrollTop, maxScroll);
+  const clampedScrollTop = Math.max(0, Math.min(scrollTop - VIEWPORT_PADDING_Y_PX / 2, maxScroll));
   const overscanPx = OVERSCAN_ROWS * ROW_HEIGHT_PX;
 
   const startIdx =
@@ -202,16 +247,24 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
   const paddingBottom = Math.max(0, totalHeight - (offsets[endIdx] ?? totalHeight));
   const visibleEntries = filtered.entries.slice(startIdx, endIdx);
 
-  function handleScroll(ev: Event) {
-    const el = ev.currentTarget as HTMLDivElement;
-    setScrollTop(el.scrollTop);
+  function handleScroll(ev: JSX.TargetedEvent<HTMLDivElement>) {
+    const el = ev.currentTarget;
+    const nextScrollTop = el.scrollTop;
+    if (scrollRafRef.current === null) {
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        setScrollTop(el.scrollTop);
+      });
+    }
+    const prevScrollTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = nextScrollTop;
     if (programmaticScrollRef.current) return;
 
     if (el.scrollHeight <= el.clientHeight) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom > 32 && autoScroll) {
+    const distanceFromBottom = el.scrollHeight - nextScrollTop - el.clientHeight;
+    if (distanceFromBottom > 32 && nextScrollTop < prevScrollTop && autoScroll) {
       setAutoScroll(false);
-    } else if (distanceFromBottom <= 8 && !autoScroll) {
+    } else if (distanceFromBottom <= 8 && nextScrollTop > prevScrollTop && !autoScroll) {
       setAutoScroll(true);
     }
   }
@@ -222,6 +275,7 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
     if (!el) return;
     programmaticScrollRef.current = true;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
     setScrollTop(el.scrollTop);
     scheduleProgrammaticScrollReset();
   }
@@ -243,15 +297,23 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
     entry.timer = window.setTimeout(() => {
       URL.revokeObjectURL(url);
       pendingRevokesRef.current = pendingRevokesRef.current.filter((item) => item !== entry);
-    }, 1000);
+    }, BLOB_REVOKE_DELAY_MS);
     pendingRevokesRef.current.push(entry);
   }
 
+  const latestLag = useMemo(() => {
+    for (let i = logState.entries.length - 1; i >= 0; i -= 1) {
+      const entry = logState.entries[i];
+      if (entry?.kind === "lag") return entry;
+    }
+    return null;
+  }, [logState.entries]);
+
   const matchLabel = filtered.regexError
     ? `Invalid regex: ${filtered.regexError}`
-    : query !== ""
-      ? `${filtered.matchCount} ${filtered.matchCount === 1 ? "match" : "matches"}`
-      : `${logState.lineCount.toLocaleString("en-US")} ${logState.lineCount === 1 ? "line" : "lines"}`;
+    : debouncedQuery !== ""
+      ? `${filtered.matchCount.toLocaleString()} ${filtered.matchCount === 1 ? "match" : "matches"}`
+      : `${logState.lineCount.toLocaleString()} ${logState.lineCount === 1 ? "line" : "lines"}`;
 
   return (
     <section class="pipe-shell" aria-label="Live terminal logs">
@@ -261,9 +323,11 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
             type="search"
             class="pipe-search-input"
             aria-label="Search logs"
+            aria-invalid={filtered.regexError !== null}
+            aria-describedby="pipe-match-status"
             placeholder="Search logs…"
             value={query}
-            onInput={(ev) => setQuery((ev.currentTarget as HTMLInputElement).value)}
+            onInput={(ev) => setQuery(ev.currentTarget.value)}
           />
           <button
             type="button"
@@ -275,8 +339,9 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
             .*
           </button>
           <span
+            id="pipe-match-status"
             class={`pipe-match-count ${filtered.regexError ? "error" : ""}`}
-            aria-live={query !== "" || filtered.regexError ? "polite" : "off"}
+            aria-live={debouncedQuery !== "" || filtered.regexError ? "polite" : "off"}
           >
             {matchLabel}
           </span>
@@ -316,17 +381,26 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
         </div>
       </div>
 
+      <div class="sr-only" aria-live="polite">
+        {latestLag
+          ? `Skipped ${latestLag.skippedFrames.toLocaleString()} lines due to slow connection (event ${latestLag.id})`
+          : ""}
+      </div>
+
       <div class="pipe-viewport-wrap">
         <div
           ref={viewportRef}
+          // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable log viewport must be keyboard-focusable (WCAG 2.1.1)
+          tabIndex={0}
           class={`pipe-viewport ${wrapLines ? "wrap" : "nowrap"}`}
           role="log"
+          aria-live="off"
           aria-label="Piped log output"
           onScroll={handleScroll}
         >
           {filtered.entries.length === 0 ? (
             <div class="pipe-empty">
-              {query !== "" ? (
+              {debouncedQuery !== "" ? (
                 "No matching log lines."
               ) : logState.eof ? (
                 "Stream ended with no output."
@@ -351,23 +425,23 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
               {visibleEntries.map((entry) => {
                 if (entry.kind === "lag") {
                   return (
-                    <div key={entry.id} class="pipe-lag-row" role="status">
-                      ⚠ Skipped {entry.skippedFrames.toLocaleString("en-US")} lines due to slow
-                      connection
+                    <div key={entry.id} class="pipe-lag-row">
+                      <span aria-hidden="true">⚠ </span>
+                      Skipped {entry.skippedFrames.toLocaleString()} lines due to slow connection
                     </div>
                   );
                 }
 
                 return (
                   <div key={entry.seq} class="pipe-row">
-                    {entry.spans.map((span, idx) => {
+                    {entry.spans.map((span) => {
                       const css = ansiStyleToCss(span.style);
                       return css ? (
-                        <span key={idx} style={css}>
+                        <span key={`${entry.seq}:${span.offset}`} style={css}>
                           {span.text}
                         </span>
                       ) : (
-                        <span key={idx}>{span.text}</span>
+                        <span key={`${entry.seq}:${span.offset}`}>{span.text}</span>
                       );
                     })}
                   </div>
@@ -379,7 +453,7 @@ export function PipeView({ logState, sessionClosed }: PipeViewProps) {
 
         {!autoScroll && filtered.entries.length > 0 && (
           <button type="button" class="btn btn-primary pipe-jump-btn" onClick={jumpToLive}>
-            Jump to live ↓
+            Jump to live <span aria-hidden="true">↓</span>
           </button>
         )}
       </div>

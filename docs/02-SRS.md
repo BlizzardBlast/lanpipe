@@ -46,7 +46,7 @@
 
 | ID | Requirement | Acceptance Criteria |
 |---|---|---|
-| **FR-5.1** | **Real-Time Bidirectional Sync:** Text snippets, code blocks, and auto-linked `http(s)://` URLs submitted by any peer (or host CLI input) MUST broadcast immediately to all connected peers with unique ID, UTC timestamp, and peer display label. Bounded to `500` items and `5 MiB` total RAM (`64 KiB` max per item). | Submitting a snippet on Phone A appears on Laptop B within `< 150 ms` on LAN; exceeding `64 KiB` returns a clear validation error. |
+| **FR-5.1** | **Real-Time Bidirectional Sync:** Text snippets, code blocks, and auto-linked `http(s)://` URLs submitted by any peer browser MUST broadcast immediately to all connected peers with unique ID, UTC timestamp, and peer display label. Bounded to `500` items and `5 MiB` total RAM (`64 KiB` max per item). | Submitting a snippet on Phone A appears on Laptop B within `< 150 ms` on LAN; exceeding `64 KiB` returns a clear validation error. |
 | **FR-5.2** | **Plain-HTTP Clipboard Resilience:** One-tap copy MUST work on plain `http://192.168.x.x` origins where `navigator.clipboard.writeText` is blocked by browser secure-context restrictions. | Tapping **Copy** on iOS Safari and Android Chrome over plain HTTP copies the exact text to the system clipboard. |
 | **FR-5.3** | **Zero Disk Persistence:** Scratchpad entries MUST reside strictly in volatile memory and MUST NEVER be written to disk, swap files, or browser persistent storage. | Stopping `lanpipe` leaves zero scratchpad artifacts on host disk. |
 
@@ -75,7 +75,7 @@
 | **NFR-1** | **Memory Footprint** | Steady-state RSS `<= 25 MiB` idle; `<= 60 MiB` peak RSS during concurrent `10 GiB` uploads/downloads (O(1) with respect to file size). |
 | **NFR-2** | **Startup Latency** | Cold binary execution to rendered QR code on `stderr` in `<= 150 ms` on a standard modern laptop (Apple Silicon / x86_64 SSD). |
 | **NFR-3** | **Transfer Throughput** | Sustain `>= 90%` of raw TCP/LAN throughput (`>= 800 Mbps` on Gigabit Ethernet) without saturating more than 2 CPU cores. |
-| **NFR-4** | **Binary Portability & Size** | Single self-contained executable `<= 15 MiB` (release, stripped) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`) with zero external runtime libraries required. |
+| **NFR-4** | **Binary Portability & Size** | Single self-contained executable `<= 15 MiB` (release, stripped). Prebuilt releases currently ship for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`); other architectures build cleanly from source. |
 | **NFR-5** | **Fault Tolerance** | Resumable uploads survive network disconnects up to `5 minutes` (or session lifetime). Handler panics are caught cleanly (`500`) without terminating the server. |
 | **NFR-6** | **Graceful Teardown** | On `SIGINT`/`SIGTERM`, `--ttl`, `--idle`, or `--once`: broadcast `session_closing`, stop accepting new connections, drain active streams up to `5 seconds`, delete `.lanpipe-staging/` `.part` files, unregister mDNS, and exit `0`. |
 | **NFR-7** | **Browser Compatibility** | Full core functionality on latest two major releases of iOS Safari, Android Chrome, desktop Chrome, Firefox, and Safari over plain HTTP (and HTTPS when `--tls` is enabled). |
@@ -100,7 +100,7 @@
 ```text
 USAGE:
     lanpipe [OPTIONS] [PATHS]...
-    lanpipe recv [OPTIONS]        # Supports --ttl, --idle, --bind, --port, --mdns, --tls, --no-qr, --quiet
+    lanpipe recv [OPTIONS]        # Supports --ttl, --idle, --bind, --port, --mdns, --tls, --tls-cert, --tls-key, --no-qr, --quiet, -v/--verbose
 
 ARGS:
     [PATHS]...                    Files or directories to share for download (Send mode)

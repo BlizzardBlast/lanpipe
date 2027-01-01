@@ -25,14 +25,17 @@ pub fn render_qr_string(url: &str) -> Result<String, qr2term::QrError> {
     // On dark terminals, white glyphs ('█') form the light quiet zone and spaces (' ')
     // form the dark modules; on light terminals, cameras scan the inverted contrast cleanly.
     let rows = size.div_ceil(2);
-    let mut out = String::with_capacity(rows * (size + 1));
+    let mut out = String::with_capacity(rows * (size * 3 + 1));
     for row_pair in 0..rows {
         let top_row = row_pair * 2;
         let bottom_row = top_row + 1;
         for col in 0..size {
-            let top = pixels[top_row * size + col];
+            let top = pixels.get(top_row * size + col).copied().unwrap_or(QrLight);
             let bottom = if bottom_row < size {
-                pixels[bottom_row * size + col]
+                pixels
+                    .get(bottom_row * size + col)
+                    .copied()
+                    .unwrap_or(QrLight)
             } else {
                 QrLight
             };
@@ -166,7 +169,12 @@ pub fn write_startup_banner<W: Write>(
 
     let host = format_host_ip(info.active_ip);
     match info.active_iface_name {
-        Some(name) => writeln!(writer, "Interface: {name} ({host}:{})", info.port)?,
+        Some(name) => writeln!(
+            writer,
+            "Interface: {} ({host}:{})",
+            crate::net::tty::sanitize_terminal_label(name),
+            info.port
+        )?,
         None => writeln!(writer, "Listening: {host}:{}", info.port)?,
     }
 
@@ -227,7 +235,12 @@ pub fn write_nic_switch_banner<W: Write>(
 
     let host = format_host_ip(info.active_ip);
     match info.active_iface_name {
-        Some(name) => writeln!(writer, "Interface: {name} ({host}:{})", info.port)?,
+        Some(name) => writeln!(
+            writer,
+            "Interface: {} ({host}:{})",
+            crate::net::tty::sanitize_terminal_label(name),
+            info.port
+        )?,
         None => writeln!(writer, "Listening: {host}:{}", info.port)?,
     }
     writeln!(writer, "Join URL:  {}", info.join_url)?;

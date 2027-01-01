@@ -1,7 +1,7 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "files": {
-    "includes": ["src/**"]
+    "includes": ["src/**", "vite.config.ts", "package.json", "tsconfig.json", "biome.json"]
   },
   "formatter": {
     "enabled": true,
@@ -11,8 +11,15 @@
   },
   "linter": {
     "enabled": true,
+    "domains": {
+      "react": "recommended",
+      "test": "recommended"
+    },
     "rules": {
-      "preset": "recommended"
+      "preset": "recommended",
+      "suspicious": {
+        "noConsole": "error"
+      }
     }
   },
   "overrides": [
@@ -22,9 +29,6 @@
         "rules": {
           "complexity": {
             "noImportantStyles": "off"
-          },
-          "style": {
-            "noDescendingSpecificity": "off"
           }
         }
       }

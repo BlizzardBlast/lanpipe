@@ -10,11 +10,9 @@ use rand::rngs::OsRng;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use crate::auth::cookie::{
-    COOKIE_NAME, extract_cookie_value, format_set_cookie, iter_session_cookie_values,
-};
+use crate::auth::cookie::{format_set_cookie, iter_session_cookie_values};
 use crate::auth::peer::{PeerInfo, PeerStore};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -25,15 +23,9 @@ pub struct AuthService {
 }
 
 struct AuthInner {
-    session_secret_b64url: String,
+    session_secret_b64url: Zeroizing<String>,
     hmac_key: Zeroizing<[u8; 32]>,
     peers: PeerStore,
-}
-
-impl Drop for AuthInner {
-    fn drop(&mut self) {
-        self.session_secret_b64url.zeroize();
-    }
 }
 
 impl fmt::Debug for AuthService {
@@ -48,17 +40,16 @@ impl fmt::Debug for AuthService {
 
 impl AuthService {
     pub fn generate() -> Result<Self, std::io::Error> {
-        let mut token_bytes = [0u8; 32];
+        let mut token_bytes = Zeroizing::new([0u8; 32]);
         let mut hmac_key = Zeroizing::new([0u8; 32]);
         OsRng
-            .try_fill_bytes(&mut token_bytes)
+            .try_fill_bytes(token_bytes.as_mut())
             .map_err(|e| std::io::Error::other(format!("OS CSPRNG failure: {e}")))?;
         OsRng
             .try_fill_bytes(hmac_key.as_mut())
             .map_err(|e| std::io::Error::other(format!("OS CSPRNG failure: {e}")))?;
 
-        let session_secret_b64url = URL_SAFE_NO_PAD.encode(token_bytes);
-        token_bytes.zeroize();
+        let session_secret_b64url = Zeroizing::new(URL_SAFE_NO_PAD.encode(token_bytes.as_slice()));
 
         // Validate HMAC initialization eagerly so runtime `compute_mac` cannot fail.
         let _ = HmacSha256::new_from_slice(hmac_key.as_slice())
@@ -84,9 +75,6 @@ impl AuthService {
     pub fn verify_capability_token(&self, candidate: &str) -> bool {
         let expected = self.inner.session_secret_b64url.as_bytes();
         let actual = candidate.as_bytes();
-        if actual.len() != expected.len() {
-            return false;
-        }
         bool::from(actual.ct_eq(expected))
     }
 
@@ -115,10 +103,11 @@ impl AuthService {
         self.register_peer(user_agent, tls)
     }
 
-    /// Inspects all `Cookie` headers (supporting RFC 9113 HTTP/2 split Cookie fields).
+    /// Inspects up to 8 `lanpipe_sid` cookie values across all `Cookie` headers
+    /// (supporting RFC 9113 HTTP/2 split Cookie fields while bounding HMAC CPU cost).
     #[must_use]
     pub fn verify_cookie_headers(&self, headers: &HeaderMap) -> Option<PeerInfo> {
-        for cookie_value in iter_session_cookie_values(headers) {
+        for cookie_value in iter_session_cookie_values(headers).take(8) {
             if let Some(peer) = self.verify_cookie_value(cookie_value) {
                 return Some(peer);
             }
@@ -126,10 +115,15 @@ impl AuthService {
         None
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn verify_cookie_header(&self, cookie_header: &str) -> Option<PeerInfo> {
-        let value = extract_cookie_value(cookie_header, COOKIE_NAME)?;
-        self.verify_cookie_value(value)
+        for val in crate::auth::cookie::iter_cookie_values_in_str(cookie_header).take(8) {
+            if let Some(peer) = self.verify_cookie_value(val) {
+                return Some(peer);
+            }
+        }
+        None
     }
 
     #[must_use]
@@ -146,12 +140,18 @@ impl AuthService {
             return None;
         }
 
-        let provided_mac = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
-        let expected_mac = self.compute_mac(peer_id, issued_str)?;
-
-        if provided_mac.len() != expected_mac.len() {
+        if sig_b64.len() != 43 {
             return None;
         }
+        let mut provided_mac = [0u8; 32];
+        let decoded_len = URL_SAFE_NO_PAD
+            .decode_slice(sig_b64.as_bytes(), &mut provided_mac)
+            .ok()?;
+        if decoded_len != expected_mac_len() {
+            return None;
+        }
+        let expected_mac = self.compute_mac(peer_id, issued_str);
+
         if !bool::from(provided_mac.as_slice().ct_eq(expected_mac.as_slice())) {
             return None;
         }
@@ -176,18 +176,28 @@ impl AuthService {
 
     fn sign_cookie_value(&self, peer_id: &str, issued_unix: i64) -> String {
         let issued_str = issued_unix.to_string();
-        let mac_bytes = self.compute_mac(peer_id, &issued_str).unwrap_or([0u8; 32]);
+        let mac_bytes = self.compute_mac(peer_id, &issued_str);
         let sig_b64 = URL_SAFE_NO_PAD.encode(mac_bytes);
         format!("{peer_id}.{issued_str}.{sig_b64}")
     }
 
-    fn compute_mac(&self, peer_id: &str, issued_str: &str) -> Option<[u8; 32]> {
-        let mut mac = HmacSha256::new_from_slice(self.inner.hmac_key.as_slice()).ok()?;
+    fn compute_mac(&self, peer_id: &str, issued_str: &str) -> [u8; 32] {
+        // Key is a fixed 32-byte array validated in `AuthService::generate()`;
+        // HMAC accepts keys of any length, so `new_from_slice` cannot fail.
+        let mut mac = match HmacSha256::new_from_slice(self.inner.hmac_key.as_slice()) {
+            Ok(m) => m,
+            Err(_) => unreachable!("HMAC-SHA256 accepts 32-byte keys"),
+        };
         mac.update(peer_id.as_bytes());
         mac.update(b".");
         mac.update(issued_str.as_bytes());
-        Some(mac.finalize().into_bytes().into())
+        mac.finalize().into_bytes().into()
     }
+}
+
+#[inline]
+const fn expected_mac_len() -> usize {
+    32
 }
 
 #[cfg(test)]

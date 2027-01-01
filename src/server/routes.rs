@@ -55,20 +55,30 @@ struct FilesListResponse {
 }
 
 pub async fn healthz() -> Response {
-    json_ok(&HealthResponse { status: "ok" })
+    let mut resp = json_ok(&HealthResponse { status: "ok" });
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 pub async fn join(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if request.method() != Method::GET {
+        let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return resp;
+    }
     let peer_ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
+        .map(|ci| ci.0.ip().to_canonical());
 
     if let Some(ip) = peer_ip
-        && state.join_limiter.is_blocked(ip)
+        && let Some(retry_after) = state.join_limiter.retry_after_secs(ip)
     {
         return too_many_requests_html_response(
             "Too many invalid join attempts. Wait a minute, then scan the QR code again.",
+            retry_after,
         );
     }
 
@@ -159,7 +169,7 @@ pub async fn get_session(
 
 pub async fn list_files(State(state): State<Arc<AppState>>) -> Response {
     let shared = state.resources.list_descriptors();
-    let received = state.received_files.read().clone();
+    let received = state.received_files.read().iter().rev().cloned().collect();
     let mut response = json_ok(&FilesListResponse { shared, received });
     response
         .headers_mut()

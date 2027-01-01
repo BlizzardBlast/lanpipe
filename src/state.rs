@@ -89,7 +89,10 @@ impl AppState {
         config: SessionConfig,
         writer: W,
     ) -> Result<Arc<Self>, std::io::Error> {
-        let recv = Some(Arc::new(RecvGate::with_writer(writer)));
+        let recv = config
+            .capabilities
+            .recv
+            .then(|| Arc::new(RecvGate::with_writer(writer)));
         Self::build(config, recv)
     }
 

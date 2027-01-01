@@ -6,9 +6,9 @@
 
 Key security invariants enforced in code:
 
-* 256-bit `OsRng` capability token handshake exchanged for an HMAC-SHA256 `HttpOnly; SameSite=Strict` session cookie (`subtle::ConstantTimeEq`).
+* 256-bit `OsRng` capability token handshake exchanged for an HMAC-SHA256 `HttpOnly; SameSite=Lax` session cookie (`subtle::ConstantTimeEq`).
 * Zero implicit `$PWD` exposure; all shared resources use opaque IDs.
-* Server-side `Origin` allowlist blocking cross-site requests, DNS rebinding, and CSWSH.
+* Server-side `Origin` allowlist, Fetch Metadata (`Sec-Fetch-Site`: `cross-site` and `same-site` rejected on mutations and `/ws`), and per-IP `/join` failure rate limiting blocking cross-site requests, DNS rebinding, and CSWSH.
 * Strict `--read-only` enforcement and loopback-only `--proxy` upstream defaults.
 * `#![forbid(unsafe_code)]` across the entire Rust crate.
 
@@ -16,7 +16,7 @@ Key security invariants enforced in code:
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (in-development milestones) | Yes |
+| `0.1.x` | Yes |
 
 ## Reporting a Vulnerability
 

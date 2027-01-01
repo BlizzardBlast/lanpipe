@@ -304,6 +304,11 @@ async fn streaming_directory_zip_extracts_cleanly_and_excludes_escaping_symlinks
 
     // Attempt to place an escaping symlink inside the shared directory.
     let symlink_created = create_file_symlink(&outside_secret, &shared_dir.join("escape.txt"));
+    #[cfg(unix)]
+    assert!(
+        symlink_created,
+        "creating test symlink must succeed on Unix"
+    );
 
     let server = TestServer::start(&[shared_dir.to_str().unwrap()]).await;
     let client = raw_client();
@@ -626,7 +631,7 @@ async fn embedded_spa_serves_br_gz_etag_304_and_zero_external_assets() {
             .headers()
             .get(CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("no-cache")
+        Some("private, no-cache")
     );
 
     // 2. Gzip negotiation
@@ -660,12 +665,13 @@ async fn embedded_spa_serves_br_gz_etag_304_and_zero_external_assets() {
             .headers()
             .get(CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("no-cache")
+        Some("private, no-cache")
     );
     let html = html_resp.text().await.expect("html text");
     assert!(html.contains("<div id=\"app\">"));
+    let html_without_svg_ns = html.replace("http://www.w3.org/2000/svg", "");
     assert!(
-        !html.contains("https://") && !html.contains("http://"),
+        !html_without_svg_ns.contains("https://") && !html_without_svg_ns.contains("http://"),
         "embedded index.html must contain zero external asset URLs"
     );
 
@@ -694,8 +700,114 @@ async fn embedded_spa_serves_br_gz_etag_304_and_zero_external_assets() {
             .headers()
             .get(CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("public, max-age=31536000, immutable")
+        Some("private, max-age=31536000, immutable")
     );
+    let asset_plain = client
+        .get(format!("{}{asset_path}", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .expect("fetch embedded js identity");
+    let asset_body = asset_plain.text().await.expect("asset text");
+    let asset_scrubbed = asset_body
+        .replace("http://www.w3.org/2000/svg", "")
+        .replace("http://www.w3.org/1998/Math/MathML", "")
+        .replace("http://www.w3.org/1999/xhtml", "")
+        .replace("http://localhost", "");
+    assert!(
+        !asset_scrubbed.contains("https://") && !asset_scrubbed.contains("http://"),
+        "embedded JS asset must contain zero external URLs"
+    );
+
+    if let Some(css_path) = html
+        .split('"')
+        .find(|part| part.starts_with("/assets/") && part.ends_with(".css"))
+    {
+        let css_plain = client
+            .get(format!("{}{css_path}", server.base_url()))
+            .header(COOKIE, &cookie)
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .expect("fetch embedded css identity");
+        assert_eq!(css_plain.status(), StatusCode::OK);
+        let css_body = css_plain.text().await.expect("css text");
+        assert!(
+            !css_body.contains("https://") && !css_body.contains("http://"),
+            "embedded CSS asset must contain zero external URLs"
+        );
+    }
+
+    // HEAD /, POST / -> 405 with Allow: GET, HEAD; direct .br/.gz -> 404; br;q=0 -> identity
+    let head_root = client
+        .head(format!("{}/", server.base_url()))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .expect("head /");
+    assert_eq!(head_root.status(), StatusCode::OK);
+
+    let post_root = client
+        .post(format!("{}/", server.base_url()))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .expect("post /");
+    assert_eq!(post_root.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        post_root
+            .headers()
+            .get("allow")
+            .and_then(|v| v.to_str().ok()),
+        Some("GET, HEAD")
+    );
+
+    // Unauthenticated POST / must return 401 uniformly (no 405 oracle).
+    let unauth_post_root = client
+        .post(format!("{}/", server.base_url()))
+        .send()
+        .await
+        .expect("unauth post /");
+    assert_eq!(unauth_post_root.status(), StatusCode::UNAUTHORIZED);
+
+    // HEAD /join?t=<valid> returns 405 with Allow: GET and no Set-Cookie.
+    let head_join = client
+        .head(format!(
+            "{}/join?t={}",
+            server.base_url(),
+            server.state.auth.join_token()
+        ))
+        .send()
+        .await
+        .expect("head /join");
+    assert_eq!(head_join.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        head_join
+            .headers()
+            .get("allow")
+            .and_then(|v| v.to_str().ok()),
+        Some("GET")
+    );
+    assert!(head_join.headers().get(SET_COOKIE).is_none());
+
+    let direct_br = client
+        .get(format!("{}{asset_path}.br", server.base_url()))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .expect("direct .br");
+    assert_eq!(direct_br.status(), StatusCode::NOT_FOUND);
+
+    let br_disabled = client
+        .get(format!("{}/", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header(ACCEPT_ENCODING, "br; q=0, identity")
+        .send()
+        .await
+        .expect("br q=0");
+    assert_eq!(br_disabled.status(), StatusCode::OK);
+    assert!(br_disabled.headers().get(CONTENT_ENCODING).is_none());
 
     // Verify Origin check isn't bypassed for API even when SPA is active
     let bad_origin = client
@@ -750,8 +862,9 @@ async fn stalled_file_download_times_out_and_releases_download_permit() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let big_file = dir.path().join("big.bin");
-    // Large enough to exceed socket send buffers and the 4-chunk mpsc queue.
-    std::fs::write(&big_file, vec![0x5Au8; 4 * 1024 * 1024]).expect("write big file");
+    // Large enough (16 MiB) to exceed Linux auto-tuned loopback TCP buffers and the 4-chunk queue.
+    const BIG_FILE_SIZE: usize = 16 * 1024 * 1024;
+    std::fs::write(&big_file, vec![0x5Au8; BIG_FILE_SIZE]).expect("write big file");
 
     let cli = Cli::try_parse_from([
         "lanpipe",
@@ -812,6 +925,183 @@ async fn stalled_file_download_times_out_and_releases_download_permit() {
     );
     assert_eq!(server.state.lifecycle.active_transfers(), 0);
 
+    // Read remaining bytes to EOF and prove the server aborted mid-stream instead of completing.
+    let mut remainder = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut remainder)).await;
+    let total_bytes_read = n + remainder.len();
+    assert!(
+        total_bytes_read < BIG_FILE_SIZE,
+        "expected stalled download to abort before full 16 MiB body (read {total_bytes_read} bytes)"
+    );
+
     drop(tcp);
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn download_range_validation_etag_last_modified_and_if_range() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let file_path = temp.path().join("range-check.bin");
+    let payload: Vec<u8> = (0..1024_u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file_path, &payload).expect("write fixture");
+
+    let server = TestServer::start(&[file_path.to_str().unwrap()]).await;
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "curl/8.0").await;
+    let file_id = server.state.resources.list_descriptors()[0].id.clone();
+    let url = format!("{}/api/files/{file_id}", server.base_url());
+
+    // Base GET emits ETag + Last-Modified.
+    // RFC 9110 §14.2: HEAD ignores Range and returns 200 OK with full Content-Length.
+    let head_range = client
+        .head(&url)
+        .header(COOKIE, &cookie)
+        .header(RANGE, "bytes=0-15")
+        .send()
+        .await
+        .expect("head with range");
+    assert_eq!(head_range.status(), StatusCode::OK);
+    assert_eq!(
+        head_range
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("1024")
+    );
+    assert!(head_range.headers().get(CONTENT_RANGE).is_none());
+    let full = client
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .expect("full GET");
+    assert_eq!(full.status(), StatusCode::OK);
+    let etag = full
+        .headers()
+        .get(reqwest::header::ETAG)
+        .expect("ETag header")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(full.headers().get(reqwest::header::LAST_MODIFIED).is_some());
+    assert_eq!(full.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Invalid Range syntax -> 200 OK full body (RFC 9110).
+    let invalid_range = client
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .header(RANGE, "bytes=+0-10")
+        .send()
+        .await
+        .expect("invalid range GET");
+    assert_eq!(invalid_range.status(), StatusCode::OK);
+    assert_eq!(
+        invalid_range.bytes().await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+
+    // Valid syntactically but out-of-bounds Range -> 416 Range Not Satisfiable.
+    let oob_range = client
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .header(RANGE, "bytes=2000-2048")
+        .send()
+        .await
+        .expect("oob range GET");
+    assert_eq!(oob_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Matching strong If-Range -> 206 Partial Content.
+    let if_range_match = client
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .header(RANGE, "bytes=10-19")
+        .header("If-Range", &etag)
+        .send()
+        .await
+        .expect("matching If-Range");
+    assert_eq!(if_range_match.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        if_range_match.bytes().await.unwrap().as_ref(),
+        &payload[10..20]
+    );
+
+    // Mismatched If-Range -> 200 OK full body.
+    let if_range_miss = client
+        .get(&url)
+        .header(COOKIE, &cookie)
+        .header(RANGE, "bytes=10-19")
+        .header("If-Range", "\"stale-etag\"")
+        .send()
+        .await
+        .expect("mismatched If-Range");
+    assert_eq!(if_range_miss.status(), StatusCode::OK);
+    assert_eq!(
+        if_range_miss.bytes().await.unwrap().as_ref(),
+        payload.as_slice()
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_rejects_empty_note_invalid_json_binary_and_disabled_scratchpad() {
+    let drop_dir = tempfile::tempdir().expect("tempdir");
+    let server =
+        TestServer::start(&["--drop", drop_dir.path().to_str().unwrap(), "--no-pad"]).await;
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "iPhone Safari/604.1").await;
+    let mut ws = connect_ws(&server, &cookie, None).await;
+    assert_eq!(next_ws_json(&mut ws).await["type"], "hello");
+
+    ws.send(WsMessage::Text("not valid json".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_ws_json(&mut ws).await["payload"]["code"],
+        "INVALID_MESSAGE"
+    );
+
+    ws.send(WsMessage::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_ws_json(&mut ws).await["payload"]["code"],
+        "INVALID_MESSAGE"
+    );
+
+    ws.send(WsMessage::Text(
+        json!({ "type": "scratchpad_add", "payload": { "text": "hello" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        next_ws_json(&mut ws).await["payload"]["code"],
+        "INVALID_MESSAGE"
+    );
+
+    let _ = ws.close(None).await;
+    server.shutdown().await;
+
+    let pad_server = TestServer::start(&[]).await;
+    let pad_cookie = join_cookie(&client, &pad_server, "iPhone Safari/604.1").await;
+    let mut pad_ws = connect_ws(&pad_server, &pad_cookie, None).await;
+    assert_eq!(next_ws_json(&mut pad_ws).await["type"], "hello");
+    assert_eq!(next_ws_json(&mut pad_ws).await["type"], "scratchpad_sync");
+
+    pad_ws
+        .send(WsMessage::Text(
+            json!({ "type": "scratchpad_add", "payload": { "text": "   \n  " } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_ws_json(&mut pad_ws).await["payload"]["code"],
+        "INVALID_MESSAGE"
+    );
+    let _ = pad_ws.close(None).await;
+    pad_server.shutdown().await;
 }

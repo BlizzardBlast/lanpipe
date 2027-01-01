@@ -1,2 +1,23 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+Cargo.lock text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.ps1 text eol=lf
+web/**/*.ts text eol=lf
+web/**/*.tsx text eol=lf
+web/**/*.js text eol=lf
+web/**/*.jsx text eol=lf
+web/**/*.mjs text eol=lf
+web/**/*.cjs text eol=lf
+web/**/*.css text eol=lf
+web/**/*.html text eol=lf
+web/**/*.svg text eol=lf

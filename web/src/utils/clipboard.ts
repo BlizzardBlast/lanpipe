@@ -1,6 +1,11 @@
 export async function copyText(text: string): Promise<boolean> {
   // 1. Modern Clipboard API (works on HTTPS / localhost secure contexts)
-  if (typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext) {
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.writeText === "function" &&
+    typeof window !== "undefined" &&
+    window.isSecureContext
+  ) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -18,11 +23,18 @@ export async function copyText(text: string): Promise<boolean> {
   const el = document.createElement("textarea");
   el.value = text;
   el.setAttribute("readonly", "");
+  el.setAttribute("aria-hidden", "true");
+  el.tabIndex = -1;
   el.style.position = "fixed";
   el.style.top = "0";
-  el.style.left = "-9999px";
+  el.style.left = "0";
+  el.style.width = "1px";
+  el.style.height = "1px";
+  el.style.pointerEvents = "none";
+  el.style.opacity = "0";
+  el.style.fontSize = "16px";
   document.body.appendChild(el);
-  el.focus();
+  el.focus({ preventScroll: true });
   el.select();
   el.setSelectionRange(0, text.length); // Required for iOS Safari
 

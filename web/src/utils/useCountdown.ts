@@ -9,10 +9,28 @@ export function useCountdown(expiresAt?: string | null): string | null {
       setCountdown(null);
       return;
     }
-    const tick = () => setCountdown(formatCountdown(expiresAt));
+    const target = Date.parse(expiresAt);
+    if (Number.isNaN(target)) {
+      setCountdown(null);
+      return;
+    }
+    let id: number | null = null;
+    const tick = () => {
+      setCountdown(formatCountdown(expiresAt));
+      if (Date.now() >= target && id !== null) {
+        window.clearInterval(id);
+        id = null;
+      }
+    };
     tick();
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
+    if (Date.now() < target) {
+      id = window.setInterval(tick, 1000);
+    }
+    return () => {
+      if (id !== null) {
+        window.clearInterval(id);
+      }
+    };
   }, [expiresAt]);
 
   return countdown;

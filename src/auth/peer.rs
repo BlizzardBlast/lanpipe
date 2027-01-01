@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use parking_lot::RwLock;
 use rand::TryRngCore;
@@ -17,9 +18,16 @@ pub struct PeerInfo {
     pub joined_at: OffsetDateTime,
 }
 
+#[derive(Debug)]
+struct PeerRecord {
+    info: PeerInfo,
+    last_seen_ms: AtomicU64,
+}
+
 /// Bounded, concurrent in-memory registry of authenticated LAN peers.
 pub struct PeerStore {
-    peers: RwLock<HashMap<String, PeerInfo>>,
+    peers: RwLock<HashMap<String, PeerRecord>>,
+    started_at: Instant,
     any_peer_connected: AtomicBool,
 }
 
@@ -34,21 +42,33 @@ impl PeerStore {
     pub fn new() -> Self {
         Self {
             peers: RwLock::new(HashMap::new()),
+            started_at: Instant::now(),
             any_peer_connected: AtomicBool::new(false),
         }
     }
 
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     pub fn insert_new(&self, user_agent: Option<&str>) -> PeerInfo {
         let peer_label = parse_peer_label(user_agent);
+        let now_ms = self.elapsed_ms();
         let mut peers = self.peers.write();
-        Self::evict_oldest_if_full(&mut peers);
+        Self::evict_lru_if_full(&mut peers);
         let peer_id = Self::generate_unique_peer_id(&peers);
         let info = PeerInfo {
             peer_id: peer_id.clone(),
             peer_label,
             joined_at: OffsetDateTime::now_utc(),
         };
-        peers.insert(peer_id, info.clone());
+        peers.insert(
+            peer_id,
+            PeerRecord {
+                info: info.clone(),
+                last_seen_ms: AtomicU64::new(now_ms),
+            },
+        );
         drop(peers);
         self.mark_connected();
         info
@@ -56,7 +76,12 @@ impl PeerStore {
 
     #[must_use]
     pub fn get(&self, peer_id: &str) -> Option<PeerInfo> {
-        self.peers.read().get(peer_id).cloned()
+        let peers = self.peers.read();
+        let record = peers.get(peer_id)?;
+        record
+            .last_seen_ms
+            .fetch_max(self.elapsed_ms(), Ordering::Relaxed);
+        Some(record.info.clone())
     }
 
     pub fn mark_connected(&self) {
@@ -80,7 +105,7 @@ impl PeerStore {
 
     #[must_use]
     pub fn list_peers(&self) -> Vec<PeerInfo> {
-        let mut list: Vec<PeerInfo> = self.peers.read().values().cloned().collect();
+        let mut list: Vec<PeerInfo> = self.peers.read().values().map(|r| r.info.clone()).collect();
         list.sort_by(|a, b| {
             b.joined_at
                 .cmp(&a.joined_at)
@@ -89,11 +114,16 @@ impl PeerStore {
         list
     }
 
-    fn evict_oldest_if_full(peers: &mut HashMap<String, PeerInfo>) {
+    fn evict_lru_if_full(peers: &mut HashMap<String, PeerRecord>) {
         while peers.len() >= MAX_ACTIVE_PEERS {
             let oldest_key = peers
                 .iter()
-                .min_by_key(|(_, info)| info.joined_at)
+                .min_by(|(ka, va), (kb, vb)| {
+                    va.last_seen_ms
+                        .load(Ordering::Relaxed)
+                        .cmp(&vb.last_seen_ms.load(Ordering::Relaxed))
+                        .then_with(|| ka.cmp(kb))
+                })
                 .map(|(key, _)| key.clone());
             match oldest_key {
                 Some(key) => {
@@ -104,7 +134,7 @@ impl PeerStore {
         }
     }
 
-    fn generate_unique_peer_id(peers: &HashMap<String, PeerInfo>) -> String {
+    fn generate_unique_peer_id(peers: &HashMap<String, PeerRecord>) -> String {
         for _ in 0..8 {
             let candidate = generate_peer_id();
             if !peers.contains_key(&candidate) {
@@ -129,12 +159,21 @@ fn generate_peer_id() -> String {
     )
 }
 
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 #[must_use]
 pub fn parse_peer_label(user_agent: Option<&str>) -> String {
     let Some(ua) = user_agent else {
         return "LAN Device".to_owned();
     };
-    let lower = ua.to_ascii_lowercase();
+    let bounded = &ua[..floor_utf8_boundary(ua, 512)];
+    let lower = bounded.to_ascii_lowercase();
 
     if lower.contains("curl/") {
         return "curl".to_owned();
@@ -159,7 +198,7 @@ pub fn parse_peer_label(user_agent: Option<&str>) -> String {
         ""
     };
 
-    let browser = if lower.contains("edg/") || lower.contains("edgios") {
+    let browser = if lower.contains("edg/") || lower.contains("edgios") || lower.contains("edga/") {
         "Edge"
     } else if lower.contains("firefox/") || lower.contains("fxios") {
         "Firefox"

@@ -11,6 +11,7 @@ export interface AnsiStyle {
 export interface AnsiSpan {
   text: string;
   style: AnsiStyle;
+  offset: number;
 }
 
 const STANDARD_FG_VARS: readonly string[] = [
@@ -35,9 +36,35 @@ const BRIGHT_FG_VARS: readonly string[] = [
   "var(--ansi-bright-white)",
 ];
 
-// Matches OSC sequences (\x1b]...BEL or ST), ECMA-48 CSI sequences (\x1b[...final), or stray ESC.
-// biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI parser intentionally matches ESC and BEL control characters.
-const ANSI_TOKEN_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[([0-?]*[ -/]*[@-~])|\x1b/g;
+const STANDARD_BG_VARS: readonly string[] = [
+  "var(--ansi-bg-black)",
+  "var(--ansi-bg-red)",
+  "var(--ansi-bg-green)",
+  "var(--ansi-bg-yellow)",
+  "var(--ansi-bg-blue)",
+  "var(--ansi-bg-magenta)",
+  "var(--ansi-bg-cyan)",
+  "var(--ansi-bg-white)",
+];
+
+const BRIGHT_BG_VARS: readonly string[] = [
+  "var(--ansi-bg-bright-black)",
+  "var(--ansi-bg-bright-red)",
+  "var(--ansi-bg-bright-green)",
+  "var(--ansi-bg-bright-yellow)",
+  "var(--ansi-bg-bright-blue)",
+  "var(--ansi-bg-bright-magenta)",
+  "var(--ansi-bg-bright-cyan)",
+  "var(--ansi-bg-bright-white)",
+];
+
+// Matches OSC (\x1b]...BEL|ST), ECMA-48 CSI (\x1b[...final), 2-byte/charset ESC (\x1b(B etc.), or stray ESC.
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const ANSI_TOKEN_RE = new RegExp(
+  `${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)|${ESC}\\[([0-?]*[ -/]*[@-~])|${ESC}[ -/]+[@-~]|${ESC}[@-Z\\\\-_]|${ESC}`,
+  "g",
+);
 
 function clampByte(n: number): number {
   if (!Number.isFinite(n)) return 0;
@@ -52,15 +79,15 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
-function xterm256Color(index: number): string | undefined {
+function xterm256Color(index: number, isBg = false): string | undefined {
   if (!Number.isInteger(index) || index < 0 || index > 255) {
     return undefined;
   }
   if (index < 8) {
-    return STANDARD_FG_VARS[index];
+    return isBg ? STANDARD_BG_VARS[index] : STANDARD_FG_VARS[index];
   }
   if (index < 16) {
-    return BRIGHT_FG_VARS[index - 8];
+    return isBg ? BRIGHT_BG_VARS[index - 8] : BRIGHT_FG_VARS[index - 8];
   }
   if (index < 232) {
     const c = index - 16;
@@ -112,6 +139,7 @@ function applySgrParams(current: AnsiStyle, paramBody: string): AnsiStyle {
 
   for (let i = 0; i < parts.length; i += 1) {
     const code = parts[i];
+    if (code === undefined) continue;
     if (code === 0) {
       delete next.fg;
       delete next.bg;
@@ -144,28 +172,33 @@ function applySgrParams(current: AnsiStyle, paramBody: string): AnsiStyle {
     } else if (code === 39) {
       delete next.fg;
     } else if (code >= 40 && code <= 47) {
-      next.bg = STANDARD_FG_VARS[code - 40];
+      next.bg = STANDARD_BG_VARS[code - 40];
     } else if (code === 49) {
       delete next.bg;
     } else if (code >= 90 && code <= 97) {
       next.fg = BRIGHT_FG_VARS[code - 90];
     } else if (code >= 100 && code <= 107) {
-      next.bg = BRIGHT_FG_VARS[code - 100];
+      next.bg = BRIGHT_BG_VARS[code - 100];
     } else if (code === 38 || code === 48) {
       const isFg = code === 38;
       const mode = parts[i + 1];
-      if (mode === 5 && i + 2 < parts.length) {
-        const color = xterm256Color(parts[i + 2]);
+      if (mode === 5) {
+        if (i + 2 >= parts.length) break;
+        const idx = parts[i + 2] ?? 0;
+        const color = xterm256Color(idx, !isFg);
         if (color) {
           if (isFg) next.fg = color;
           else next.bg = color;
         }
         i += 2;
-      } else if (mode === 2 && i + 4 < parts.length) {
-        const color = rgbToHex(parts[i + 2], parts[i + 3], parts[i + 4]);
+      } else if (mode === 2) {
+        if (i + 4 >= parts.length) break;
+        const color = rgbToHex(parts[i + 2] ?? 0, parts[i + 3] ?? 0, parts[i + 4] ?? 0);
         if (isFg) next.fg = color;
         else next.bg = color;
         i += 4;
+      } else if (mode !== undefined) {
+        break;
       }
     }
   }
@@ -182,20 +215,20 @@ export function parseAnsiLine(raw: string): AnsiSpan[] {
   let currentStyle: AnsiStyle = {};
   let cursor = 0;
 
-  const pushText = (text: string) => {
+  const pushText = (text: string, offset: number) => {
     if (text.length === 0) return;
     const prev = spans[spans.length - 1];
     if (prev && stylesEqual(prev.style, currentStyle)) {
       prev.text += text;
     } else {
-      spans.push({ text, style: cloneStyle(currentStyle) });
+      spans.push({ text, style: cloneStyle(currentStyle), offset });
     }
   };
 
   for (const match of raw.matchAll(ANSI_TOKEN_RE)) {
     const start = match.index ?? 0;
     if (start > cursor) {
-      pushText(raw.slice(cursor, start));
+      pushText(raw.slice(cursor, start), cursor);
     }
     const csiBody = match[1];
     if (csiBody?.endsWith("m")) {
@@ -205,11 +238,11 @@ export function parseAnsiLine(raw: string): AnsiSpan[] {
   }
 
   if (cursor < raw.length) {
-    pushText(raw.slice(cursor));
+    pushText(raw.slice(cursor), cursor);
   }
 
   if (spans.length === 0) {
-    return [{ text: "", style: {} }];
+    return [{ text: "", style: {}, offset: 0 }];
   }
 
   return spans;

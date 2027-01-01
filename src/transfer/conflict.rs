@@ -17,21 +17,19 @@ pub(crate) async fn resolve_conflict_path(
     let initial_candidate = parent_dir.join(file_name);
 
     match policy {
-        ConflictPolicy::Reject => {
-            if tokio::fs::try_exists(&initial_candidate)
-                .await
-                .unwrap_or(false)
-            {
-                return Err(AppError::ConflictPolicyReject(format!(
-                    "File '{}' already exists and conflict policy is set to reject.",
-                    rel.as_str()
-                )));
-            }
-            Ok(initial_candidate)
-        }
+        ConflictPolicy::Reject => match tokio::fs::symlink_metadata(&initial_candidate).await {
+            Ok(_) => Err(AppError::ConflictPolicyReject(format!(
+                "File '{}' already exists and conflict policy is set to reject.",
+                rel.as_str()
+            ))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(initial_candidate),
+            Err(err) => Err(AppError::Internal(format!(
+                "failed to inspect destination metadata: {err}"
+            ))),
+        },
         ConflictPolicy::Overwrite => match tokio::fs::symlink_metadata(&initial_candidate).await {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if crate::transfer::path_guard::is_symlink_or_junction(&meta) {
                     return Err(AppError::BadPath(
                         "Upload destination is a symbolic link.".to_owned(),
                     ));
@@ -61,24 +59,31 @@ pub(crate) async fn resolve_conflict_path(
             ))),
         },
         ConflictPolicy::Rename => {
-            if !tokio::fs::try_exists(&initial_candidate)
-                .await
-                .unwrap_or(false)
-            {
-                // Also verify a dangling symlink isn't sitting at initial_candidate.
-                if tokio::fs::symlink_metadata(&initial_candidate)
-                    .await
-                    .is_err()
-                {
+            match tokio::fs::symlink_metadata(&initial_candidate).await {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     return Ok(initial_candidate);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(AppError::Internal(format!(
+                        "failed to inspect destination metadata: {err}"
+                    )));
                 }
             }
 
             for index in 1..=MAX_RENAME_ATTEMPTS {
                 let candidate_name = format_rename_candidate(file_name, index);
                 let candidate_path = parent_dir.join(&candidate_name);
-                if tokio::fs::symlink_metadata(&candidate_path).await.is_err() {
-                    return Ok(candidate_path);
+                match tokio::fs::symlink_metadata(&candidate_path).await {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Ok(candidate_path);
+                    }
+                    Ok(_) => continue,
+                    Err(err) => {
+                        return Err(AppError::Internal(format!(
+                            "failed to inspect rename candidate metadata: {err}"
+                        )));
+                    }
                 }
             }
 
@@ -99,7 +104,9 @@ pub fn format_rename_candidate(name: &str, index: u32) -> String {
     if suffix.len() + ext.len() < MAX_SEGMENT_BYTES {
         let max_stem_bytes = MAX_SEGMENT_BYTES - suffix.len() - ext.len();
         let truncated_stem = truncate_utf8_prefix(stem, max_stem_bytes);
-        return format!("{truncated_stem}{suffix}{ext}");
+        if !truncated_stem.is_empty() {
+            return format!("{truncated_stem}{suffix}{ext}");
+        }
     }
 
     let max_stem = stem

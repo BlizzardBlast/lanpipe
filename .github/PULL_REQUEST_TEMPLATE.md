@@ -1,6 +1,6 @@
 ## Summary
 
-<!-- Describe what this PR implements or fixes and which milestone (M0–M5) it targets. -->
+<!-- Describe what this PR implements or fixes and which milestone or area it targets. -->
 
 ## Requirements Covered
 
@@ -9,9 +9,14 @@
 ## Verification Gates
 
 - [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --all-targets --all-features -- -D warnings`
-- [ ] `cargo test --all-targets`
-- [ ] Frontend checks (`cd web && npm ci && npm run typecheck && npm run build`) *(M1 onward)*
+- [ ] `cargo clippy --locked --all-targets -- -D warnings`
+- [ ] `cargo clippy --locked --all-targets --all-features -- -D warnings`
+- [ ] `cargo test --locked --all-targets`
+- [ ] `cargo test --locked --all-targets --features dev-no-web`
+- [ ] `cargo test --doc --locked`
+- [ ] Frontend checks (`cd web && npm ci && npm run check && npm run typecheck && npm run test && npm run build`)
+- [ ] Security audits (if dependencies changed): `cargo audit` and `cd web && npm audit --omit=dev --audit-level=high`
+- [ ] Installer scripts (if modified): `sh -n install.sh`, `shellcheck -s sh install.sh`, and `install.ps1` PowerShell AST parse
 
 ## Security & Invariants Checklist
 

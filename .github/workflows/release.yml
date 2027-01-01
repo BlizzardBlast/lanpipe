@@ -9,13 +9,39 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-version:
+    name: Verify Tag Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches Cargo.toml [package].version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_version="${TAG_NAME#v}"
+          cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [ "${tag_version}" != "${cargo_version}" ]; then
+            echo "error: tag ${TAG_NAME} (${tag_version}) does not match Cargo.toml version (${cargo_version})" >&2
+            exit 1
+          fi
+
   web:
     name: Build Embedded SPA
+    needs: [verify-version]
+    if: ${{ !cancelled() && (needs.verify-version.result == 'success' || needs.verify-version.result == 'skipped') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -25,6 +51,8 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - working-directory: web
         run: npm ci
+      - working-directory: web
+        run: npm run check
       - working-directory: web
         run: npm run typecheck
       - working-directory: web
@@ -42,6 +70,7 @@ jobs:
     name: Build (${{ matrix.target }})
     needs: [web]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -70,11 +99,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+      - name: Test release target (default features)
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: cargo test --locked --all-targets --target "${TARGET}"
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "${TARGET}"
         shell: bash
+      - name: Smoke-test binary (--version)
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          GITHUB_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$("target/${TARGET}/release/${BIN_NAME}" --version)"
+          echo "${out}"
+          expected_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          case "${out}" in
+            *"${expected_ver}"*) ;;
+            *)
+              echo "error: expected --version output to contain '${expected_ver}', got '${out}'" >&2
+              exit 1
+              ;;
+          esac
       - name: Enforce NFR-4 binary size cap (<= 15 MiB)
         env:
           TARGET: ${{ matrix.target }}
@@ -95,13 +147,14 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
-          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${REF_NAME#v}"
-          if [[ ! "${REF_NAME}" =~ ^v[0-9] ]]; then
-            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           fi
           stage="pkg/lanpipe-${version}-${TARGET}"
           mkdir -p "${stage}" dist
@@ -114,21 +167,25 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           BIN_NAME: ${{ matrix.bin_name }}
-          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = $env:REF_NAME -replace '^v', ''
-          if ($env:REF_NAME -notmatch '^v[0-9]') {
-            $match = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
-            $version = $match.Matches[0].Groups[1].Value
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF -replace '^refs/tags/v', ''
+          } else {
+            $version = (python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])' | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
+              throw "Failed to parse [package].version from Cargo.toml (exit code $LASTEXITCODE)"
+            }
           }
           $pkgName = "lanpipe-$version-$env:TARGET"
           $stage = Join-Path "pkg" $pkgName
           New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
           Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" (Join-Path $stage $env:BIN_NAME)
           Copy-Item README.md, LICENSE $stage
-          Compress-Archive -Path $stage -DestinationPath "dist/$pkgName.zip"
+          Compress-Archive -Path $stage -DestinationPath "dist/$pkgName.zip" -Force
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
@@ -141,22 +198,11 @@ jobs:
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - name: Verify tag matches Cargo.toml version
-        env:
-          TAG_NAME: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag_version="${TAG_NAME#v}"
-          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [ "${tag_version}" != "${cargo_version}" ]; then
-            echo "error: tag ${TAG_NAME} (${tag_version}) does not match Cargo.toml version (${cargo_version})" >&2
-            exit 1
-          fi
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
@@ -167,7 +213,14 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum lanpipe-* > SHA256SUMS.txt
+          LC_ALL=C sha256sum lanpipe-*.tar.gz lanpipe-*.zip > SHA256SUMS.txt
+          count="$(wc -l < SHA256SUMS.txt | tr -d '[:space:]')"
+          if [ "${count}" -ne 3 ]; then
+            echo "error: expected 3 release archives in SHA256SUMS.txt, got ${count}" >&2
+            cat SHA256SUMS.txt >&2
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
         env:

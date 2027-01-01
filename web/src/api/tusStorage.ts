@@ -13,22 +13,30 @@ export function buildStorageKey(
   return `lanpipe:tus:${sessionId}:${relativePath}:${size}:${lastModified}`;
 }
 
+export const VALID_UPLOAD_URL = /^\/api\/uploads\/[^/?#]+$/;
+
 export function loadPersistedUpload(key: string, fingerprint: string): PersistedUpload | null {
   try {
     if (typeof sessionStorage === "undefined") return null;
     const raw = sessionStorage.getItem(key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedUpload>;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
     if (
-      typeof parsed.uploadUrl === "string" &&
-      parsed.uploadUrl.startsWith("/api/uploads/") &&
-      typeof parsed.offset === "number" &&
-      parsed.fingerprint === fingerprint
+      typeof record.uploadUrl === "string" &&
+      VALID_UPLOAD_URL.test(record.uploadUrl) &&
+      typeof record.offset === "number" &&
+      Number.isSafeInteger(record.offset) &&
+      record.offset >= 0 &&
+      record.fingerprint === fingerprint
     ) {
       return {
-        uploadUrl: parsed.uploadUrl,
-        offset: parsed.offset,
-        fingerprint: parsed.fingerprint,
+        uploadUrl: record.uploadUrl,
+        offset: record.offset,
+        fingerprint: record.fingerprint,
       };
     }
     return null;

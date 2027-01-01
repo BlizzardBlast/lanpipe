@@ -48,8 +48,8 @@ Initial active tab uses `session.primary_tab` returned by `/api/session`.
 * **Recently Received List:** Updates live via `files_updated` WebSocket event showing filename, size, uploader label, and timestamp.
 
 ### 3.2 Resumable `tus` Upload Client State Machine (`web/src/api/tus.ts`)
-* **Chunk Size:** Adaptive—`2 MiB` default (`1 MiB` on slow/mobile retries, `4 MiB` on fast desktop links).
-* **Persistence Key:** Stores `{ uploadUrl, offset, fileFingerprint }` in `sessionStorage` keyed by `session_id + file.name + file.size + file.lastModified` so resuming works seamlessly across brief network drops without leaking filenames across sessions.
+* **Chunk Size:** Adaptive—`4 MiB` default (`1 MiB` on slow/mobile retries, `8 MiB` on fast desktop links).
+* **Persistence Key:** Stores `{ uploadUrl, offset, fingerprint }` in `sessionStorage` keyed by `lanpipe:tus:${sessionId}:${relativePath}:${size}:${lastModified}` so resuming works seamlessly across brief network drops without leaking filenames across sessions.
 * **State Transitions:**
   1. `QUEUED` -> `CREATING` (`POST /api/uploads` with Base64-encoded `filename` and `relativePath`).
   2. `CREATING` -> `UPLOADING` (sequential `PATCH` chunks with `Content-Type: application/offset+octet-stream` and `Upload-Offset`).
@@ -67,7 +67,7 @@ Initial active tab uses `session.primary_tab` returned by `/api/session`.
 * **Backpressure Banner (`pipe_lagged`):** Inline amber alert row inserted directly in the log stream: `"⚠ Skipped 1,420 lines due to slow connection"`.
 * **EOF Banner (`pipe_eof`):** Subtle footer badge: `"Stream ended (EOF) — logs remain searchable until session closes"`.
 * **XSS-Safe ANSI Parser (`web/src/utils/ansi.ts`):**
-  * Parses SGR sequences (`[...m`) into immutable `{ text: string, style: AnsiStyle }[]` tokens rendered as Preact JSX `<span>` elements (never `dangerouslySetInnerHTML`).
+  * Parses SGR sequences (`\x1b[...m`) into immutable `{ text: string, style: AnsiStyle }[]` tokens rendered as Preact JSX `<span>` elements (never `dangerouslySetInnerHTML`).
   * Supports reset (`0`), bold (`1`), dim (`2`), italic (`3`), underline (`4`), standard 8/16 foreground & background colors (`30–37`, `40–47`, `90–97`, `100–107`), 256-color (`38;5;N`, `48;5;N`), and 24-bit RGB (`38;2;R;G;B`, `48;2;R;G;B`).
 * **Performance:** Caps client DOM list to the configured ring buffer (e.g., `5,000` lines) with lightweight viewport windowing/virtualization so scrolling stays 60 FPS on mid-range mobile phones.
 
@@ -80,7 +80,7 @@ Initial active tab uses `session.primary_tab` returned by `/api/session`.
   * If another peer already claimed the stream (`409 RECV_ALREADY_CLAIMED`): displays `"Another device already sent data to this session."`
 
 ### 3.5 Ephemeral Scratchpad View (`ScratchpadView.tsx` — `FR-5.1`, `FR-5.2`, `FR-5.3`)
-* Composer bar at top (hidden when `read_only == true`): auto-expanding textarea, character/byte counter (`64 KiB` max), `Cmd/Ctrl + Enter` shortcut + **Send** button.
+* Composer bar at top (hidden when `read_only == true`): vertically resizable textarea (`resize: vertical`, up to `320px`), character/byte counter (`64 KiB` max), `Cmd/Ctrl + Enter` shortcut + **Send** button.
 * Reverse-chronological list of cards showing:
   * Author label (`Host`, `iPhone Safari`) + relative timestamp.
   * Rendered content: preserves whitespace/monospace for multi-line snippets; safely auto-links `https?://...` tokens with `target="_blank" rel="noopener noreferrer"`.
@@ -97,26 +97,39 @@ export async function copyText(text: string): Promise<boolean> {
     } catch { /* fall through */ }
   }
   // 2. Fallback for plain http://192.168.x.x on iOS Safari & Android Chrome
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   const el = document.createElement("textarea");
   el.value = text;
   el.setAttribute("readonly", "");
+  el.setAttribute("aria-hidden", "true");
+  el.tabIndex = -1;
   el.style.position = "fixed";
   el.style.top = "0";
-  el.style.left = "-9999px";
+  el.style.left = "0";
+  el.style.width = "1px";
+  el.style.height = "1px";
+  el.style.pointerEvents = "none";
+  el.style.opacity = "0";
+  el.style.fontSize = "16px";
   document.body.appendChild(el);
-  el.focus();
+  el.focus({ preventScroll: true });
   el.select();
   el.setSelectionRange(0, text.length); // Required for iOS Safari
   let ok = false;
   try {
-    ok = document.execCommand("copy");
+    ok = typeof document.execCommand === "function" && document.execCommand("copy");
+  } catch {
+    ok = false;
   } finally {
     document.body.removeChild(el);
+    if (prevActive?.isConnected) {
+      prevActive.focus({ preventScroll: true });
+    }
   }
   return ok;
 }
 ```
-If both return `false`, the UI opens an inline pre-selected `<textarea>` toast prompting `"Tap Copy"`.
+If both return `false`, the UI opens an accessible pre-selected `"Tap Copy"` modal dialog (`CopyFallbackDialog.tsx`).
 
 ### 3.6 Localhost Preview View (`ProxyView.tsx` — `FR-6.3`)
 * Grid of cards—one per `--proxy` target:
@@ -138,9 +151,10 @@ If both return `false`, the UI opens an inline pre-selected `<textarea>` toast p
 Keep dependencies minimal so builds are fast, reproducible, and strictly under `100 KiB` gzipped:
 
 * **Runtime dependencies:** `preact` (only runtime dependency; zero icon/CSS/state frameworks).
-* **Dev dependencies:** `typescript`, `vite`, `@preact/preset-vite`, `vite-plugin-compression` (generates both `.br` and `.gz` alongside assets in `web/dist/`), `vitest`, `jsdom`.
+* **Dev dependencies:** `typescript`, `vite`, `@preact/preset-vite` (with a zero-dependency inline `precompressAssets()` plugin in `web/vite.config.ts` using `node:zlib` to emit both `.br` and `.gz` into `web/dist/`), `@biomejs/biome`, `vitest`, `jsdom`.
 * **Required npm scripts:**
   * `npm run dev` — Local Vite dev server with proxy to local `lanpipe` port for UI iteration.
+  * `npm run check` / `npm run format:check` — Biome linting and formatting verification.
   * `npm run typecheck` — `tsc --noEmit` (zero errors required in CI).
-  * `npm run test` — `vitest run` (runs `ansi.test.ts`, `tus.test.ts`, `clipboard.test.ts`, `App.test.tsx`).
+  * `npm run test` — `vitest run` (runs `App.test.tsx`, `ansi.test.ts`, `client.test.ts`, `clipboard.test.ts`, `CopyFallbackDialog.test.tsx`, `dropEntries.test.ts`, `ErrorBoundary.test.tsx`, `format.test.ts`, `pipeLog.test.ts`, `tus.test.ts`, `tusStorage.test.ts`, `useCopyFeedback.test.tsx`, `useCountdown.test.tsx`, `ws.test.ts`).
   * `npm run build` — `vite build` producing hashed static assets + `.br`/`.gz` compressed outputs into `web/dist/`.

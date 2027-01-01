@@ -9,16 +9,20 @@ export interface CopyFeedbackState {
 }
 
 /**
- * Shared clipboard feedback hook (`CR-P2-002`) supporting plain-HTTP fallback
- * (`FR-5.2`), unmount timer cleanup, and Escape-key dismissal.
+ * Shared clipboard feedback hook supporting plain-HTTP fallback,
+ * unmount timer/state cleanup, and focus restoration.
  */
 export function useCopyFeedback(resetMs = 1500): CopyFeedbackState {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [fallbackText, setFallbackText] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
+  const fallbackOpenRef = useRef(false);
+  const mountedRef = useRef(true);
+  const copySeqRef = useRef(0);
 
   const dismissFallback = useCallback(() => {
+    fallbackOpenRef.current = false;
     setFallbackText(null);
     const target = triggerRef.current;
     triggerRef.current = null;
@@ -28,46 +32,51 @@ export function useCopyFeedback(resetMs = 1500): CopyFeedbackState {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
     };
   }, []);
 
-  useEffect(() => {
-    if (fallbackText === null) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        dismissFallback();
+  const copy = useCallback(
+    async (key: string, text: string): Promise<void> => {
+      const seq = ++copySeqRef.current;
+      // Capture trigger before `copyText` runs the hidden-textarea `execCommand` fallback,
+      // which otherwise shifts `document.activeElement` to `<body>` before the dialog opens.
+      if (!fallbackOpenRef.current) {
+        triggerRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fallbackText, dismissFallback]);
-
-  async function copy(key: string, text: string): Promise<void> {
-    // Capture trigger before `copyText` runs the hidden-textarea `execCommand` fallback,
-    // which otherwise shifts `document.activeElement` to `<body>` before the dialog opens.
-    if (fallbackText === null) {
-      triggerRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
-    const ok = await copyText(text);
-    if (ok) {
-      triggerRef.current = null;
-      setCopiedKey(key);
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
+      const ok = await copyText(text);
+      if (!mountedRef.current || seq !== copySeqRef.current) return;
+      if (ok) {
+        triggerRef.current = null;
+        setCopiedKey(key);
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+        }
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          if (mountedRef.current) {
+            setCopiedKey((current) => (current === key ? null : current));
+          }
+        }, resetMs);
+      } else {
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+          timerRef.current = null;
+        }
+        setCopiedKey(null);
+        fallbackOpenRef.current = true;
+        setFallbackText(text);
       }
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        setCopiedKey((current) => (current === key ? null : current));
-      }, resetMs);
-    } else {
-      setFallbackText(text);
-    }
-  }
+    },
+    [resetMs],
+  );
 
   return {
     copiedKey,

@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -14,6 +13,7 @@ use reqwest::Client;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE, USER_AGENT};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -97,18 +97,15 @@ async fn nic_tab_cycling_re_renders_qr_without_dropping_active_ws_session() {
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))
     );
 
-    let switched = mock_net.cycle_next().expect("second candidate");
-    assert_eq!(switched.name, "eth0");
-    let join_url = build_join_url(
-        false,
-        mock_net.active_ip(),
-        addr.port(),
-        state.auth.join_token(),
-    );
+    let switched_ip = mock_net.cycle_next_ip().expect("second candidate ip");
+    assert_eq!(switched_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)));
+    let switched_name = mock_net.active_iface_name().expect("active iface name");
+    assert_eq!(switched_name, "eth0");
+    let join_url = build_join_url(false, switched_ip, addr.port(), state.auth.join_token());
     let banner = StartupBannerInfo::from_session(
         &cfg,
-        mock_net.active_ip(),
-        Some(&switched.name),
+        switched_ip,
+        Some(switched_name),
         addr.port(),
         &join_url,
         mock_net.candidates().len(),
@@ -155,7 +152,7 @@ async fn quiet_mode_emits_only_single_join_url_even_during_tus_upload() {
     let bin = env!("CARGO_BIN_EXE_lanpipe");
     let drop_dir = tempfile::tempdir().expect("temp drop dir");
 
-    let mut child = Command::new(bin)
+    let mut child = tokio::process::Command::new(bin)
         .args([
             "--bind",
             "127.0.0.1",
@@ -171,14 +168,16 @@ async fn quiet_mode_emits_only_single_join_url_even_during_tus_upload() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("spawn lanpipe --quiet");
 
     let mut stdout = child.stdout.take().expect("stdout pipe");
     let mut stderr = BufReader::new(child.stderr.take().expect("stderr pipe"));
     let mut join_line = String::new();
-    stderr
-        .read_line(&mut join_line)
+    tokio::time::timeout(Duration::from_secs(5), stderr.read_line(&mut join_line))
+        .await
+        .expect("timed out reading join URL line")
         .expect("read join URL line");
     let join_url = join_line.trim().to_owned();
     assert!(
@@ -248,14 +247,16 @@ async fn quiet_mode_emits_only_single_join_url_even_during_tus_upload() {
     assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
 
     // Wait for --once graceful shutdown.
-    let status = tokio::task::spawn_blocking(move || child.wait().expect("wait child"))
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
-        .expect("join wait");
+        .expect("timed out waiting for --once shutdown")
+        .expect("wait child");
     assert_eq!(status.code(), Some(0));
 
     let mut remaining_stderr = String::new();
     stderr
         .read_to_string(&mut remaining_stderr)
+        .await
         .expect("read remaining stderr");
     assert!(
         remaining_stderr.is_empty(),
@@ -263,7 +264,10 @@ async fn quiet_mode_emits_only_single_join_url_even_during_tus_upload() {
     );
 
     let mut stdout_bytes = Vec::new();
-    stdout.read_to_end(&mut stdout_bytes).expect("read stdout");
+    stdout
+        .read_to_end(&mut stdout_bytes)
+        .await
+        .expect("read stdout");
     assert!(stdout_bytes.is_empty(), "stdout must be completely empty");
 
     let saved = std::fs::read(drop_dir.path().join("quiet-test.bin")).expect("saved file");
@@ -301,6 +305,9 @@ fn tui_rejects_quiet_combo_and_degrades_cleanly_without_tty() {
     assert_eq!(fallback_out.status.code(), Some(0));
     assert!(fallback_out.stdout.is_empty());
     let fallback_stderr = String::from_utf8(fallback_out.stderr).expect("utf8");
-    assert!(fallback_stderr.contains("falling back to standard output"));
+    assert!(
+        fallback_stderr.contains("falling back to plain terminal output"),
+        "expected plain terminal fallback warning, got: {fallback_stderr:?}"
+    );
     assert!(fallback_stderr.contains("Join URL:"));
 }

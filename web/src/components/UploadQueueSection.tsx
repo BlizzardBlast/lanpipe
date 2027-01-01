@@ -84,7 +84,10 @@ export function UploadQueueSection({
                     {u.bytesPerSec > 0 ? ` · ${formatBytes(u.bytesPerSec)}/s` : ""}
                   </div>
                 </div>
-                <span class={`state-pill state-${u.state}`}>{stateLabel(u.state)}</span>
+                <span class={`state-pill state-${u.state}`} aria-live="polite">
+                  <span class="sr-only">{u.relativePath}: </span>
+                  {stateLabel(u.state)}
+                </span>
               </div>
 
               <div
@@ -95,11 +98,11 @@ export function UploadQueueSection({
                 aria-valuemax={100}
                 aria-valuenow={pct}
               >
-                <div class="progress-fill" style={`width: ${pct}%`} />
+                <div class="progress-fill" style={{ width: `${pct}%` }} />
               </div>
 
               {u.error && (
-                <div class="upload-error" role="alert">
+                <div class="upload-error" role={u.state === "failed" ? "alert" : "status"}>
                   {u.error}
                 </div>
               )}
@@ -107,7 +110,13 @@ export function UploadQueueSection({
               {(canPause || canResume || canCancel) && (
                 <div class="upload-actions">
                   {canPause && (
-                    <button type="button" class="btn btn-secondary" onClick={() => onPause(u.id)}>
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      aria-label={`Pause ${u.relativePath}`}
+                      disabled={sessionClosed}
+                      onClick={() => onPause(u.id)}
+                    >
                       Pause
                     </button>
                   )}
@@ -115,6 +124,7 @@ export function UploadQueueSection({
                     <button
                       type="button"
                       class="btn btn-primary"
+                      aria-label={`Resume ${u.relativePath}`}
                       disabled={sessionClosed}
                       onClick={() => onResume(u.id)}
                     >
@@ -122,7 +132,13 @@ export function UploadQueueSection({
                     </button>
                   )}
                   {canCancel && (
-                    <button type="button" class="btn btn-danger" onClick={() => onCancel(u.id)}>
+                    <button
+                      type="button"
+                      class="btn btn-danger"
+                      aria-label={`Cancel ${u.relativePath}`}
+                      disabled={sessionClosed}
+                      onClick={() => onCancel(u.id)}
+                    >
                       Cancel
                     </button>
                   )}

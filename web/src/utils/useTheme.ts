@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 
-const THEME_STORAGE_KEY = "lanpipe.theme";
+export const THEME_STORAGE_KEY = "lanpipe.theme";
 type ThemePreference = "auto" | "light" | "dark";
 
 function readStoredTheme(): ThemePreference {

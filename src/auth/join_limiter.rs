@@ -14,7 +14,7 @@ struct FailureWindow {
     failures: u32,
 }
 
-/// Bounded per-IP sliding-window limiter for failed `/join?t=...` attempts.
+/// Bounded per-IP fixed-window limiter for failed `/join?t=...` attempts.
 #[derive(Debug, Default)]
 pub struct JoinFailureLimiter {
     windows: Mutex<HashMap<IpAddr, FailureWindow>>,
@@ -22,8 +22,8 @@ pub struct JoinFailureLimiter {
 
 impl JoinFailureLimiter {
     #[must_use]
-    pub fn is_blocked(&self, ip: IpAddr) -> bool {
-        self.is_blocked_at(ip, Instant::now())
+    pub fn retry_after_secs(&self, ip: IpAddr) -> Option<u64> {
+        self.retry_after_secs_at(ip, Instant::now())
     }
 
     pub fn record_failure(&self, ip: IpAddr) {
@@ -37,23 +37,32 @@ impl JoinFailureLimiter {
 
     #[must_use]
     pub fn is_blocked_at(&self, ip: IpAddr, now: Instant) -> bool {
+        self.retry_after_secs_at(ip, now).is_some()
+    }
+
+    #[must_use]
+    pub fn retry_after_secs_at(&self, ip: IpAddr, now: Instant) -> Option<u64> {
         let key = ip.to_canonical();
         let mut windows = self.windows.lock();
-        let Some(entry) = windows.get(&key).copied() else {
-            return false;
-        };
-        if now.duration_since(entry.started) >= JOIN_FAILURE_WINDOW {
+        let entry = windows.get(&key).copied()?;
+        let elapsed = now.saturating_duration_since(entry.started);
+        if elapsed >= JOIN_FAILURE_WINDOW {
             windows.remove(&key);
-            return false;
+            return None;
         }
-        entry.failures >= MAX_FAILED_JOINS_PER_WINDOW
+        if entry.failures >= MAX_FAILED_JOINS_PER_WINDOW {
+            let remaining = JOIN_FAILURE_WINDOW.saturating_sub(elapsed);
+            Some(remaining.as_secs().max(1))
+        } else {
+            None
+        }
     }
 
     pub fn record_failure_at(&self, ip: IpAddr, now: Instant) {
         let key = ip.to_canonical();
         let mut windows = self.windows.lock();
         if let Some(entry) = windows.get_mut(&key) {
-            if now.duration_since(entry.started) >= JOIN_FAILURE_WINDOW {
+            if now.saturating_duration_since(entry.started) >= JOIN_FAILURE_WINDOW {
                 entry.started = now;
                 entry.failures = 1;
             } else {
@@ -63,9 +72,27 @@ impl JoinFailureLimiter {
         }
 
         if windows.len() >= MAX_TRACKED_JOIN_PEERS {
-            windows.retain(|_, entry| now.duration_since(entry.started) < JOIN_FAILURE_WINDOW);
+            windows.retain(|_, entry| {
+                now.saturating_duration_since(entry.started) < JOIN_FAILURE_WINDOW
+            });
             if windows.len() >= MAX_TRACKED_JOIN_PEERS {
-                return;
+                // Prefer evicting the oldest non-blocked entry so active attackers remain blocked
+                // and new offending IPs are never left unthrottled (fail-closed eviction).
+                let evict_key = windows
+                    .iter()
+                    .filter(|(_, e)| e.failures < MAX_FAILED_JOINS_PER_WINDOW)
+                    .min_by(|(ka, va), (kb, vb)| {
+                        va.started.cmp(&vb.started).then_with(|| ka.cmp(kb))
+                    })
+                    .or_else(|| {
+                        windows.iter().min_by(|(ka, va), (kb, vb)| {
+                            va.started.cmp(&vb.started).then_with(|| ka.cmp(kb))
+                        })
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(evict) = evict_key {
+                    windows.remove(&evict);
+                }
             }
         }
 
@@ -103,12 +130,17 @@ mod tests {
 
         limiter.record_failure_at(ip, start);
         assert!(limiter.is_blocked_at(ip, start));
+        assert_eq!(limiter.retry_after_secs_at(ip, start), Some(60));
         // IPv4-mapped IPv6 address must share the same canonical bucket.
         let mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0x010a));
         assert!(limiter.is_blocked_at(mapped, start));
 
+        let mid_window = start + Duration::from_secs(25);
+        assert_eq!(limiter.retry_after_secs_at(ip, mid_window), Some(35));
+
         let after_window = start + JOIN_FAILURE_WINDOW;
         assert!(!limiter.is_blocked_at(ip, after_window));
+        assert_eq!(limiter.retry_after_secs_at(ip, after_window), None);
     }
 
     #[test]
@@ -127,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_tracked_peer_capacity_bound() {
+    fn enforces_tracked_peer_capacity_bound_and_still_tracks_new_offender() {
         let limiter = JoinFailureLimiter::default();
         let now = Instant::now();
 
@@ -137,6 +169,13 @@ mod tests {
             limiter.record_failure_at(ip, now);
         }
         assert_eq!(limiter.tracked_len(), MAX_TRACKED_JOIN_PEERS);
+
+        // New offender hitting saturated table must still be tracked and blocked after threshold.
+        let attacker = IpAddr::V4(Ipv4Addr::new(192, 168, 99, 99));
+        for _ in 0..MAX_FAILED_JOINS_PER_WINDOW {
+            limiter.record_failure_at(attacker, now);
+        }
+        assert!(limiter.is_blocked_at(attacker, now));
 
         // Once expired, new entries evict stale windows cleanly.
         let later = now + JOIN_FAILURE_WINDOW;

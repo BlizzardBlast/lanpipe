@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import type { ScratchItem } from "../api/ws";
 import { CopyFallbackDialog } from "../components/CopyFallbackDialog";
 import { formatRelativeTime, tokenizeSafeLinks, utf8ByteLength } from "../utils/format";
@@ -11,6 +11,8 @@ interface ScratchpadViewProps {
   sessionClosed: boolean;
   actionsDisabled: boolean;
   error: string | null;
+  draft?: string;
+  onDraftChange?: (next: string) => void;
   onAdd: (text: string) => boolean;
   onDelete: (id: string) => void;
 }
@@ -22,21 +24,26 @@ export function ScratchpadView({
   sessionClosed,
   actionsDisabled,
   error,
+  draft: controlledDraft,
+  onDraftChange,
   onAdd,
   onDelete,
 }: ScratchpadViewProps) {
-  const [draft, setDraft] = useState("");
+  const [localDraft, setLocalDraft] = useState("");
+  const draft = controlledDraft ?? localDraft;
+  const setDraft = onDraftChange ?? setLocalDraft;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const { copiedKey, fallbackText, copy, dismissFallback } = useCopyFeedback();
 
+  const hasItems = items.length > 0;
   useEffect(() => {
-    if (items.length === 0) return;
+    if (!hasItems) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
-  }, [items.length]);
+  }, [hasItems]);
 
-  const draftBytes = utf8ByteLength(draft);
+  const draftBytes = useMemo(() => utf8ByteLength(draft), [draft]);
   const isOverLimit = draftBytes > maxItemBytes;
   const canSubmit = !readOnly && !actionsDisabled && draft.trim().length > 0 && !isOverLimit;
 
@@ -47,7 +54,14 @@ export function ScratchpadView({
     }
   }
 
-  const ordered = [...items].reverse();
+  const ordered = useMemo(
+    () =>
+      [...items].reverse().map((item) => ({
+        item,
+        segments: tokenizeSafeLinks(item.text),
+      })),
+    [items],
+  );
 
   return (
     <div>
@@ -63,6 +77,8 @@ export function ScratchpadView({
         <div class="card composer">
           <textarea
             aria-label="New scratchpad note"
+            aria-invalid={isOverLimit}
+            aria-describedby="scratchpad-byte-counter"
             placeholder="Paste a snippet, command, or URL… (Ctrl/Cmd + Enter to send)"
             value={draft}
             disabled={sessionClosed}
@@ -75,7 +91,7 @@ export function ScratchpadView({
             }}
           />
           <div class="composer-footer">
-            <span class={`byte-counter ${isOverLimit ? "over" : ""}`}>
+            <span id="scratchpad-byte-counter" class={`byte-counter ${isOverLimit ? "over" : ""}`}>
               {draftBytes.toLocaleString()} / {maxItemBytes.toLocaleString()} bytes
             </span>
             <button
@@ -96,53 +112,80 @@ export function ScratchpadView({
         </div>
       ) : (
         <div class="card-list">
-          {ordered.map((item) => (
-            <article class="card" key={item.id}>
-              <div class="note-header">
-                <div class="note-meta">
-                  <span class="note-author">{item.author}</span>
-                  <span>·</span>
-                  <span>{formatRelativeTime(item.ts, nowMs)}</span>
-                </div>
-                <div class="note-actions">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    aria-label={
-                      copiedKey === item.id ? "Copied note" : `Copy note from ${item.author}`
-                    }
-                    onClick={() => void copy(item.id, item.text)}
-                  >
-                    {copiedKey === item.id ? "Copied ✓" : "Copy"}
-                  </button>
-                  {!readOnly && (
+          {ordered.map(({ item, segments }) => {
+            const relTime = formatRelativeTime(item.ts, nowMs);
+            return (
+              <article class="card" key={item.id}>
+                <div class="note-header">
+                  <div class="note-meta">
+                    <span class="note-author">{item.author}</span>
+                    {relTime && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{relTime}</span>
+                      </>
+                    )}
+                  </div>
+                  <div class="note-actions">
                     <button
                       type="button"
-                      class="btn btn-danger"
-                      aria-label={`Delete note from ${item.author}`}
-                      disabled={actionsDisabled}
-                      onClick={() => onDelete(item.id)}
+                      class="btn btn-secondary"
+                      aria-label={
+                        copiedKey === item.id ? "Copied note" : `Copy note from ${item.author}`
+                      }
+                      onClick={() => void copy(item.id, item.text)}
                     >
-                      Delete
+                      {copiedKey === item.id ? (
+                        <>
+                          Copied <span aria-hidden="true">✓</span>
+                        </>
+                      ) : (
+                        "Copy"
+                      )}
                     </button>
-                  )}
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        class="btn btn-danger"
+                        aria-label={`Delete note from ${item.author}`}
+                        disabled={actionsDisabled}
+                        onClick={() => onDelete(item.id)}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-              <pre class="note-body">
-                {tokenizeSafeLinks(item.text).map((seg, idx) =>
-                  seg.kind === "link" ? (
-                    <a key={idx} href={seg.href} target="_blank" rel="noopener noreferrer">
-                      {seg.value}
-                    </a>
-                  ) : (
-                    <span key={idx}>{seg.value}</span>
-                  ),
-                )}
-              </pre>
-            </article>
-          ))}
+                <pre class="note-body">
+                  {segments.map((seg) =>
+                    seg.kind === "link" ? (
+                      <a
+                        key={`${item.id}:${seg.offset}`}
+                        href={seg.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {seg.value}
+                      </a>
+                    ) : (
+                      <span key={`${item.id}:${seg.offset}`}>{seg.value}</span>
+                    ),
+                  )}
+                </pre>
+              </article>
+            );
+          })}
         </div>
       )}
+
+      <span class="sr-only" aria-live="polite">
+        {copiedKey ? `Note ${copiedKey} copied to clipboard` : ""}
+      </span>
+      <span class="sr-only" aria-live="polite">
+        {!readOnly && isOverLimit
+          ? `Note exceeds maximum size of ${maxItemBytes.toLocaleString()} bytes`
+          : ""}
+      </span>
 
       <CopyFallbackDialog text={fallbackText} onClose={dismissFallback} />
     </div>

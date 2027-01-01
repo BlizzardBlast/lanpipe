@@ -16,7 +16,9 @@ export function supportsDirectoryPicker(): boolean {
   }
   const input = document.createElement("input");
   const hasAttr = "webkitdirectory" in input;
-  const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  const isIos =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
   return hasAttr && !isIos;
 }
 
@@ -34,20 +36,31 @@ export async function readAllDirectoryEntries(
   return all;
 }
 
-export async function walkEntry(entry: WebkitFileEntry, prefix: string): Promise<TusUploadItem[]> {
+export async function walkEntry(
+  entry: WebkitFileEntry,
+  prefix: string,
+  shouldContinue?: () => boolean,
+): Promise<TusUploadItem[]> {
+  if (shouldContinue && !shouldContinue()) return [];
   const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
   if (entry.isFile && entry.file) {
     const getFile = entry.file;
     const file = await new Promise<File>((resolve, reject) => {
       getFile.call(entry, resolve, reject);
     });
+    if (shouldContinue && !shouldContinue()) return [];
     return [{ file, relativePath: rel }];
   }
   if (entry.isDirectory && entry.createReader) {
     const children = await readAllDirectoryEntries(entry.createReader());
     const collected: TusUploadItem[] = [];
     for (const child of children) {
-      collected.push(...(await walkEntry(child, rel)));
+      if (shouldContinue && !shouldContinue()) break;
+      try {
+        collected.push(...(await walkEntry(child, rel, shouldContinue)));
+      } catch {
+        // Skip unreadable individual files/entries without aborting the dropped folder batch.
+      }
     }
     return collected;
   }
@@ -61,7 +74,9 @@ export function collectSynchronouslyFromDrop(dt: DataTransfer): {
   const entries: WebkitFileEntry[] = [];
   if (dt.items) {
     for (let i = 0; i < dt.items.length; i += 1) {
-      const item = dt.items[i] as DataTransferItem & {
+      const rawItem = dt.items[i];
+      if (!rawItem) continue;
+      const item = rawItem as DataTransferItem & {
         webkitGetAsEntry?: () => WebkitFileEntry | null;
       };
       const entry = item.webkitGetAsEntry?.();

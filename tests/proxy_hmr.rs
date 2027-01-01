@@ -63,12 +63,12 @@ impl MockUpstream {
     async fn start_on_port(port: u16, state: MockUpstreamState) -> Self {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let mut last_err = None;
-        for _ in 0..20 {
+        for _ in 0..40 {
             match TcpListener::bind(addr) {
                 Ok(listener) => return Self::start_on_listener(listener, state).await,
                 Err(err) => {
                     last_err = Some(err);
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
         }
@@ -94,15 +94,18 @@ impl MockUpstream {
         });
 
         // Wait until the listening socket is accepting connections cleanly.
-        for _ in 0..20 {
+        let mut ready = false;
+        for _ in 0..40 {
             if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
                 .await
                 .is_ok()
             {
+                ready = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(ready, "mock upstream on port {port} did not become ready");
 
         Self {
             port,
@@ -800,14 +803,53 @@ async fn multiple_offline_proxies_probe_concurrently_and_populate_session_manife
     let p1 = format!("two={}", closed_ports[1]);
     let p2 = format!("three={}", closed_ports[2]);
 
+    // Time `spawn_proxy_listeners` directly (excluding AppState/TLS setup) with 5 closed ports
+    // so serial probing (>= 500ms at 100ms timeout/port) is unambiguously separated from concurrent probing (~100ms).
+    let bench_ports: Vec<u16> = (0..5)
+        .map(|_| {
+            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .expect("bind ephemeral port");
+            let port = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            port
+        })
+        .collect();
+    let bench_args: Vec<String> = bench_ports
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("p{i}={p}"))
+        .collect();
+    let mut bench_cli = vec!["lanpipe", "--bind", "127.0.0.1", "--port", "0"];
+    for a in &bench_args {
+        bench_cli.push("--proxy");
+        bench_cli.push(a);
+    }
+    let bench_state = AppState::new(
+        Cli::try_parse_from(bench_cli)
+            .expect("valid bench CLI")
+            .resolve_config(true)
+            .expect("valid bench cfg"),
+    )
+    .expect("bench state");
     let started = std::time::Instant::now();
-    let harness = TestProxyHarness::start(&["--proxy", &p0, "--proxy", &p1, "--proxy", &p2]).await;
+    let bench_tasks = spawn_proxy_listeners(Arc::clone(&bench_state), None)
+        .await
+        .expect("spawn bench proxy listeners");
     let elapsed = started.elapsed();
-
+    bench_state
+        .lifecycle
+        .initiate_shutdown(lanpipe::lifecycle::ShutdownReason::HostSignal);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::future::join_all(bench_tasks),
+    )
+    .await;
     assert!(
-        elapsed < Duration::from_millis(1000),
-        "3 offline proxy startup probes must run concurrently (took {elapsed:?})"
+        elapsed < Duration::from_millis(450),
+        "5 offline proxy startup probes must run concurrently (took {elapsed:?}, serial >= 500ms)"
     );
+
+    let harness = TestProxyHarness::start(&["--proxy", &p0, "--proxy", &p1, "--proxy", &p2]).await;
 
     let client = no_redirect_client(false);
     let (cookie_pair, _) = join_cookie_and_set_cookie_header(&client, &harness).await;
@@ -907,6 +949,112 @@ async fn cross_port_origin_between_proxy_and_workspace_is_rejected() {
         .expect("proxy with own origin");
     assert_eq!(proxy_ok.status(), StatusCode::OK);
 
-    upstream.handle.shutdown();
+    upstream.stop().await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_enforces_fetch_site_strips_lanpipe_set_cookie_and_handles_offline_502() {
+    let listener =
+        TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    let app = Router::new().route(
+        "/{*path}",
+        any(|headers: HeaderMap| async move {
+            let has_hop = headers.contains_key("x-custom-hop");
+            let has_keep_alive = headers.contains_key("keep-alive");
+            let has_host = headers.contains_key(header::HOST);
+            let mut resp = Json(json!({
+                "has_hop": has_hop,
+                "has_keep_alive": has_keep_alive,
+                "has_host": has_host,
+            }))
+            .into_response();
+            resp.headers_mut().append(
+                header::SET_COOKIE,
+                "lanpipe_sid=evil; Path=/".parse().unwrap(),
+            );
+            resp.headers_mut()
+                .append(header::SET_COOKIE, "app_pref=dark; Path=/".parse().unwrap());
+            resp
+        }),
+    );
+    let handle = Handle::new();
+    let task_handle = handle.clone();
+    let server_task = tokio::spawn(async move {
+        axum_server::from_tcp(listener)
+            .expect("from_tcp")
+            .handle(task_handle)
+            .serve(app.into_make_service())
+            .await
+    });
+    // Wait until the raw mock upstream is accepting TCP connections.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < ready_deadline {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let proxy_arg = format!("web={port}");
+    let harness = TestProxyHarness::start(&["--proxy", &proxy_arg, "--read-only"]).await;
+    let client = no_redirect_client(false);
+    let (cookie_pair, _) = join_cookie_and_set_cookie_header(&client, &harness).await;
+
+    // Sec-Fetch-Site: cross-site and same-site rejected on proxy mutations.
+    for site in ["cross-site", "same-site"] {
+        let resp = client
+            .post(format!("{}/api/data", harness.proxy_url()))
+            .header(COOKIE, &cookie_pair)
+            .header("Sec-Fetch-Site", site)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // --read-only allows proxy mutations, strips Connection-nominated hop headers and Keep-Alive
+    // while preserving protected headers (Host), and strips Set-Cookie: lanpipe_sid.
+    let ok_resp = client
+        .post(format!("{}/api/data", harness.proxy_url()))
+        .header(COOKIE, &cookie_pair)
+        .header("Connection", "host, cookie, X-Custom-Hop")
+        .header("Keep-Alive", "timeout=5")
+        .header("X-Custom-Hop", "secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let set_cookies: Vec<&str> = ok_resp
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert!(
+        !set_cookies.iter().any(|c| c.starts_with("lanpipe_sid=")),
+        "upstream Set-Cookie lanpipe_sid must be stripped: {set_cookies:?}"
+    );
+    assert!(set_cookies.iter().any(|c| c.starts_with("app_pref=dark")));
+    let body: Value = ok_resp.json().await.unwrap();
+    assert_eq!(body["has_hop"], false);
+    assert_eq!(body["has_keep_alive"], false);
+    assert_eq!(body["has_host"], true);
+
+    // Offline upstream returns 502 Bad Gateway without crashing lanpipe.
+    handle.graceful_shutdown(Some(Duration::from_millis(200)));
+    let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
+    let offline_resp = client
+        .get(format!("{}/api/data", harness.proxy_url()))
+        .header(COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline_resp.status(), StatusCode::BAD_GATEWAY);
+
     harness.shutdown().await;
 }

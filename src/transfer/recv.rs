@@ -71,6 +71,25 @@ impl RecvGate {
     }
 }
 
+/// Ensures that if the `receive_payload` future is cancelled/dropped mid-transfer
+/// (e.g. HTTP/2 `RST_STREAM` or client disconnect), `lanpipe recv` records a fatal error
+/// and shuts down instead of hanging permanently in `409 RECV_ALREADY_CLAIMED`.
+struct RecvAbortGuard {
+    recv: Arc<RecvGate>,
+    lifecycle: LifecycleCoordinator,
+    completed: bool,
+}
+
+impl Drop for RecvAbortGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.recv
+                .record_fatal_error("receive stream aborted before completion".to_owned());
+            self.lifecycle.initiate_shutdown(ShutdownReason::RecvError);
+        }
+    }
+}
+
 /// `POST /api/receive` (Reverse Pipe — streams raw body to `stdout` and exits cleanly).
 pub async fn receive_payload(
     State(state): State<Arc<AppState>>,
@@ -89,6 +108,12 @@ pub async fn receive_payload(
             "Another peer has already sent data to this session.".to_owned(),
         ));
     }
+
+    let mut abort_guard = RecvAbortGuard {
+        recv: Arc::clone(recv),
+        lifecycle: state.lifecycle.clone(),
+        completed: false,
+    };
 
     let _permit = Arc::clone(&state.transfer_permits)
         .acquire_owned()
@@ -123,11 +148,8 @@ pub async fn receive_payload(
         let chunk = match chunk_res {
             Ok(bytes) => bytes,
             Err(err) => {
-                let _ = writer.flush().await;
                 recv.record_fatal_error(format!("receive stream read error: {err}"));
-                state
-                    .lifecycle
-                    .initiate_shutdown(ShutdownReason::HostSignal);
+                state.lifecycle.initiate_shutdown(ShutdownReason::RecvError);
                 return Err(AppError::BadRequest(format!(
                     "Receive stream interrupted: {err}"
                 )));
@@ -141,9 +163,7 @@ pub async fn receive_payload(
         if let Err(err) = writer.write_all(&chunk).await {
             let msg = format!("failed writing received payload to stdout: {err}");
             recv.record_fatal_error(msg.clone());
-            state
-                .lifecycle
-                .initiate_shutdown(ShutdownReason::HostSignal);
+            state.lifecycle.initiate_shutdown(ShutdownReason::RecvError);
             return Err(AppError::Internal(msg));
         }
 
@@ -154,21 +174,11 @@ pub async fn receive_payload(
     if let Err(err) = writer.flush().await {
         let msg = format!("failed flushing received payload to stdout: {err}");
         recv.record_fatal_error(msg.clone());
-        state
-            .lifecycle
-            .initiate_shutdown(ShutdownReason::HostSignal);
+        state.lifecycle.initiate_shutdown(ShutdownReason::RecvError);
         return Err(AppError::Internal(msg));
     }
 
-    let mut inner_sink = writer.into_inner();
-    if let Err(err) = inner_sink.flush().await {
-        let msg = format!("failed flushing underlying stdout sink: {err}");
-        recv.record_fatal_error(msg.clone());
-        state
-            .lifecycle
-            .initiate_shutdown(ShutdownReason::HostSignal);
-        return Err(AppError::Internal(msg));
-    }
+    drop(writer);
 
     if !state.config.quiet && !crate::tui::is_tui_active() {
         let safe_peer = sanitize_terminal_label(&peer.peer_label);
@@ -178,6 +188,9 @@ pub async fn receive_payload(
     let json = serde_json::to_vec(&ReceiveResponse { bytes_written }).map_err(|err| {
         AppError::Internal(format!("failed to serialize receive response: {err}"))
     })?;
+    let json_len = json.len();
+
+    abort_guard.completed = true;
 
     let stream = ShutdownAfterResponseStream {
         payload: Some(Bytes::from(json)),
@@ -193,6 +206,9 @@ pub async fn receive_payload(
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(len_val) = HeaderValue::from_str(&json_len.to_string()) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, len_val);
+    }
     Ok(resp)
 }
 

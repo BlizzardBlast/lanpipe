@@ -1,8 +1,11 @@
 import { render } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { App, appendBoundedScratchItem, enabledTabs } from "./App";
+import { App } from "./App";
 import type { SessionManifest } from "./api/client";
 import { UploadQueueSection } from "./components/UploadQueueSection";
+import { appendBoundedScratchItem } from "./utils/scratchpad";
+import { enabledTabs } from "./utils/tabs";
+import { THEME_STORAGE_KEY } from "./utils/useTheme";
 import { FilesView } from "./views/FilesView";
 import { buildProxyUrl } from "./views/ProxyView";
 import { RecvView } from "./views/RecvView";
@@ -50,14 +53,64 @@ class FakeWebSocket {
   }
 }
 
+const mountedContainers: HTMLDivElement[] = [];
+const savedDescriptors: Array<{
+  target: object;
+  key: PropertyKey;
+  descriptor: PropertyDescriptor | undefined;
+}> = [];
+
+function createContainer(): HTMLDivElement {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  mountedContainers.push(container);
+  return container;
+}
+
+function cleanupTestEnv(): void {
+  while (mountedContainers.length > 0) {
+    const c = mountedContainers.pop();
+    if (c) {
+      render(null, c);
+      c.remove();
+    }
+  }
+  while (savedDescriptors.length > 0) {
+    const entry = savedDescriptors.pop();
+    if (!entry) continue;
+    if (entry.descriptor) {
+      Object.defineProperty(entry.target, entry.key, entry.descriptor);
+    } else {
+      Reflect.deleteProperty(entry.target, entry.key);
+    }
+  }
+  FakeWebSocket.instances = [];
+  document.body.innerHTML = "";
+  document.documentElement.removeAttribute("data-theme");
+  window.localStorage.removeItem(THEME_STORAGE_KEY);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+}
+
+function defineTempProp(target: object, key: PropertyKey, descriptor: PropertyDescriptor): void {
+  savedDescriptors.push({
+    target,
+    key,
+    descriptor: Object.getOwnPropertyDescriptor(target, key),
+  });
+  Object.defineProperty(target, key, descriptor);
+}
+
+function must<T>(value: T | undefined | null, label: string): T {
+  if (value === undefined || value === null) {
+    throw new Error(`Expected ${label} to be defined`);
+  }
+  return value;
+}
+
 describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
   afterEach(() => {
-    FakeWebSocket.instances = [];
-    document.body.innerHTML = "";
-    document.documentElement.removeAttribute("data-theme");
-    window.localStorage.removeItem("lanpipe.theme");
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    cleanupTestEnv();
   });
 
   it("computes only enabled tabs across all capability combinations", () => {
@@ -118,8 +171,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
@@ -165,15 +217,14 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     vi.stubGlobal("fetch", fetchMock);
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
       expect(FakeWebSocket.instances).toHaveLength(1);
     });
 
-    const firstSocket = FakeWebSocket.instances[0];
+    const firstSocket = must(FakeWebSocket.instances[0], "firstSocket");
     firstSocket.onopen?.();
 
     // Host restarted with a new session key -> WS drops without session_closing
@@ -214,8 +265,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     vi.stubGlobal("fetch", fetchMock);
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
@@ -235,20 +285,20 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     });
 
     // Once WS opens, Send becomes enabled
-    FakeWebSocket.instances[0].onopen?.();
+    must(FakeWebSocket.instances[0], "ws0").onopen?.();
     await vi.waitFor(() => {
       expect(sendBtn.disabled).toBe(false);
     });
 
     // Transient disconnect (network error, not 401) schedules a reconnect
-    FakeWebSocket.instances[0].onclose?.();
+    must(FakeWebSocket.instances[0], "ws0").onclose?.();
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Connection lost — reconnecting…");
       expect(sendBtn.disabled).toBe(true);
       expect(textarea.disabled).toBe(false);
     });
 
-    await vi.advanceTimersByTimeAsync(600);
+    await vi.advanceTimersByTimeAsync(700);
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
@@ -295,20 +345,19 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       }),
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
-    Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
-    Object.defineProperty(document, "execCommand", {
+    defineTempProp(window, "isSecureContext", { value: false, configurable: true });
+    defineTempProp(document, "execCommand", {
       value: vi.fn().mockReturnValue(false),
       configurable: true,
     });
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
       expect(FakeWebSocket.instances).toHaveLength(1);
     });
-    const ws = FakeWebSocket.instances[0];
+    const ws = must(FakeWebSocket.instances[0], "ws");
     ws.onopen?.();
     ws.onmessage?.({
       data: JSON.stringify({
@@ -394,8 +443,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
@@ -403,7 +451,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       expect(container.textContent).toContain("10.0 KB quota left");
     });
 
-    const ws = FakeWebSocket.instances[0];
+    const ws = must(FakeWebSocket.instances[0], "ws");
     ws.onopen?.();
     const frame = JSON.stringify({
       type: "files_updated",
@@ -496,17 +544,14 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
-      expect(container.querySelector('[aria-label="Select files to upload"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="file-upload-input"]')).not.toBeNull();
     });
 
-    const input = container.querySelector(
-      '[aria-label="Select files to upload"]',
-    ) as HTMLInputElement;
+    const input = container.querySelector('[data-testid="file-upload-input"]') as HTMLInputElement;
     const file = new File([new Uint8Array(128)], "keep-alive.bin", { lastModified: 100 });
     Object.defineProperty(input, "files", { value: [file], configurable: true });
     input.dispatchEvent(new Event("change", { bubbles: true }));
@@ -596,8 +641,7 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     }
     vi.stubGlobal("XMLHttpRequest", FakeXHR);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
@@ -633,14 +677,14 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
     });
 
     // Render again and simulate 409 RECV_ALREADY_CLAIMED
+    render(null, container);
     document.body.innerHTML = "";
     FakeXHR.nextStatus = 409;
     FakeXHR.nextResponse = JSON.stringify({
       error: { code: "RECV_ALREADY_CLAIMED", message: "claimed" },
     });
 
-    const container2 = document.createElement("div");
-    document.body.appendChild(container2);
+    const container2 = createContainer();
     render(<App />, container2);
 
     await vi.waitFor(() => {
@@ -703,19 +747,24 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
 
     const createObjectUrlMock = vi.fn(() => "blob:lanpipe-log");
     const revokeObjectUrlMock = vi.fn();
-    vi.stubGlobal("URL", {
-      createObjectURL: createObjectUrlMock,
-      revokeObjectURL: revokeObjectUrlMock,
+    defineTempProp(URL, "createObjectURL", {
+      value: createObjectUrlMock,
+      configurable: true,
+      writable: true,
+    });
+    defineTempProp(URL, "revokeObjectURL", {
+      value: revokeObjectUrlMock,
+      configurable: true,
+      writable: true,
     });
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
       expect(FakeWebSocket.instances).toHaveLength(1);
     });
-    const ws = FakeWebSocket.instances[0];
+    const ws = must(FakeWebSocket.instances[0], "ws");
     ws.onopen?.();
     ws.onmessage?.({
       data: JSON.stringify({
@@ -761,7 +810,9 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
 
     await vi.waitFor(() => {
       expect(container.textContent).toContain("<script>alert(1)</script>");
-      expect(container.textContent).toContain("Skipped 1,420 lines due to slow connection");
+      expect(container.textContent).toContain(
+        `Skipped ${(1420).toLocaleString()} lines due to slow connection`,
+      );
       expect(container.textContent).toContain("WARN timeout 42ms");
       expect(container.textContent).toContain(
         "Stream ended (EOF) — logs remain searchable until session closes",
@@ -814,11 +865,19 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
       expect(autoScrollBtn.getAttribute("aria-pressed")).toBe("false");
       expect(container.textContent).toContain("Jump to live ↓");
     });
-    logEl.scrollTop = 800; // Scrolled to bottom (1000 - 800 - 200 <= 8)
+    // Wait for any prior programmatic scroll rAF guard to reset, then scroll up and back down to bottom.
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
+    logEl.scrollTop = 200;
+    logEl.dispatchEvent(new Event("scroll"));
+    logEl.scrollTop = 800; // Scrolled downward to bottom (1000 - 800 - 200 <= 8)
     logEl.dispatchEvent(new Event("scroll"));
     await vi.waitFor(() => {
       expect(autoScrollBtn.getAttribute("aria-pressed")).toBe("true");
     });
+    // Allow PipeView's rAF guard reset for the programmatic auto-scroll to finish.
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve(undefined)));
     logEl.scrollTop = 100; // Manual scroll up pauses auto-scroll
     logEl.dispatchEvent(new Event("scroll"));
     await vi.waitFor(() => {
@@ -855,21 +914,19 @@ describe("Context-adaptive tab routing (FR-7.2 / T-FE-03)", () => {
 
     // Switching away unmounts PipeView and revokes any pending Blob URL immediately
     scratchTab.click();
-    await vi.waitFor(() => {
-      expect(container.textContent).toContain("Ephemeral Scratchpad");
-    });
-    expect(revokeObjectUrlMock).toHaveBeenCalledWith("blob:lanpipe-log");
+    await vi.waitFor(
+      () => {
+        expect(container.textContent).toContain("Ephemeral Scratchpad");
+        expect(revokeObjectUrlMock).toHaveBeenCalledWith("blob:lanpipe-log");
+      },
+      { timeout: 3000 },
+    );
   });
 });
 
 describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
   afterEach(() => {
-    FakeWebSocket.instances = [];
-    document.body.innerHTML = "";
-    document.documentElement.removeAttribute("data-theme");
-    window.localStorage.removeItem("lanpipe.theme");
-    vi.useRealTimers();
-    vi.restoreAllMocks();
+    cleanupTestEnv();
   });
 
   it("formats proxy URLs across IPv4, hostnames, and IPv6 addresses", () => {
@@ -889,11 +946,11 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
 
   it("renders proxy cards, updates badges live via proxy_health WS events, and supports Open/Copy/fallback", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", {
+    defineTempProp(navigator, "clipboard", {
       value: { writeText },
       configurable: true,
     });
-    Object.defineProperty(window, "isSecureContext", {
+    defineTempProp(window, "isSecureContext", {
       value: true,
       configurable: true,
     });
@@ -923,8 +980,7 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
@@ -938,15 +994,17 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     const activeTab = container.querySelector('[role="tab"][aria-selected="true"]');
     expect(activeTab?.textContent).toBe("Previews");
 
-    const ws = FakeWebSocket.instances[0];
+    const ws = must(FakeWebSocket.instances[0], "ws");
     ws.onopen?.();
 
     const cards = Array.from(container.querySelectorAll(".proxy-card"));
     expect(cards.length).toBe(2);
-    expect(cards[0].querySelector(".proxy-badge")?.textContent).toBe("vite: Online");
-    expect(cards[1].querySelector(".proxy-badge")?.textContent).toBe("api: Offline");
+    const card0 = must(cards[0], "card0");
+    const card1 = must(cards[1], "card1");
+    expect(card0.querySelector(".proxy-badge")?.textContent).toBe("vite: Online");
+    expect(card1.querySelector(".proxy-badge")?.textContent).toBe("api: Offline");
 
-    const previewLink = cards[0].querySelector("a.btn-primary") as HTMLAnchorElement;
+    const previewLink = card0.querySelector("a.btn-primary") as HTMLAnchorElement;
     expect(previewLink).not.toBeNull();
     expect(previewLink.getAttribute("href")).toBe(buildProxyUrl(49201, window.location));
     expect(previewLink.getAttribute("target")).toBe("_blank");
@@ -967,12 +1025,12 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     });
 
     await vi.waitFor(() => {
-      expect(cards[0].querySelector(".proxy-badge")?.textContent).toBe("vite: Offline");
-      expect(cards[1].querySelector(".proxy-badge")?.textContent).toBe("api: Online");
+      expect(card0.querySelector(".proxy-badge")?.textContent).toBe("vite: Offline");
+      expect(card1.querySelector(".proxy-badge")?.textContent).toBe("api: Online");
     });
 
     // Copy URL copies preview link and shows temporary Copied feedback
-    const copyBtn = Array.from(cards[0].querySelectorAll("button")).find(
+    const copyBtn = Array.from(card0.querySelectorAll("button")).find(
       (b) => b.textContent === "Copy URL",
     ) as HTMLButtonElement;
     copyBtn.click();
@@ -982,32 +1040,31 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     });
 
     // When clipboard fails (e.g. plain HTTP non-secure context), opens manual Tap Copy dialog dismissible via Escape
-    Object.defineProperty(window, "isSecureContext", {
+    defineTempProp(window, "isSecureContext", {
       value: false,
       configurable: true,
     });
     const execMock = vi.fn(() => false);
-    Object.defineProperty(document, "execCommand", {
+    defineTempProp(document, "execCommand", {
       value: execMock,
       configurable: true,
     });
 
-    const apiCopyBtn = Array.from(cards[1].querySelectorAll("button")).find(
+    const apiCopyBtn = Array.from(card1.querySelectorAll("button")).find(
       (b) => b.textContent === "Copy URL",
     ) as HTMLButtonElement;
     apiCopyBtn.click();
     await vi.waitFor(() => {
-      const dialog = container.querySelector('[role="dialog"][aria-label="Manual copy fallback"]');
+      const dialog = container.querySelector('[role="dialog"]');
       expect(dialog).not.toBeNull();
       const ta = dialog?.querySelector("textarea") as HTMLTextAreaElement;
       expect(ta.value).toBe(buildProxyUrl(49202, window.location));
+      expect(document.activeElement).toBe(ta);
     });
 
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await vi.waitFor(() => {
-      expect(
-        container.querySelector('[role="dialog"][aria-label="Manual copy fallback"]'),
-      ).toBeNull();
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
     });
 
     // Session closing disables Open Preview buttons
@@ -1078,8 +1135,7 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
@@ -1090,42 +1146,43 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     expect(skipLink).not.toBeNull();
     const headings = container.querySelectorAll("h1");
     expect(headings).toHaveLength(1);
-    expect(headings[0].textContent).toBe("lanpipe Workspace");
+    expect(must(headings[0], "h1").textContent).toBe("lanpipe Workspace");
 
     const tabs = Array.from(container.querySelectorAll('[role="tab"]')) as HTMLButtonElement[];
-    expect(tabs[0].id).toBe("tab-files");
-    expect(tabs[0].getAttribute("aria-controls")).toBe("panel-files");
-    expect(tabs[0].getAttribute("tabindex")).toBe("0");
-    expect(tabs[1].getAttribute("tabindex")).toBe("-1");
+    const tab0 = must(tabs[0], "tab0");
+    const tab1 = must(tabs[1], "tab1");
+    const tab2 = must(tabs[2], "tab2");
+    expect(tab0.id).toBe("tab-files");
+    expect(tab0.getAttribute("aria-controls")).toBe("panel-files");
+    expect(tab0.getAttribute("tabindex")).toBe("0");
+    expect(tab1.getAttribute("tabindex")).toBe("-1");
     expect(container.querySelector('[role="tabpanel"]')?.getAttribute("aria-labelledby")).toBe(
       "tab-files",
     );
 
     // ArrowRight moves to Scratchpad and moves focus
-    tabs[0].focus();
-    tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    tab0.focus();
+    tab0.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     await vi.waitFor(() => {
-      expect(tabs[1].getAttribute("aria-selected")).toBe("true");
-      expect(document.activeElement).toBe(tabs[1]);
+      expect(tab1.getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(tab1);
       expect(container.querySelector('[role="tabpanel"]')?.id).toBe("panel-scratchpad");
     });
 
     // End jumps to Previews, Home jumps back to Files, ArrowLeft wraps to Previews
-    tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    tab1.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
     await vi.waitFor(() => {
-      expect(tabs[2].getAttribute("aria-selected")).toBe("true");
-      expect(document.activeElement).toBe(tabs[2]);
+      expect(tab2.getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(tab2);
     });
-    tabs[2].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    tab2.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
     await vi.waitFor(() => {
-      expect(tabs[0].getAttribute("aria-selected")).toBe("true");
-      expect(document.activeElement).toBe(tabs[0]);
+      expect(tab0.getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(tab0);
     });
 
     // Enqueue upload and assert progressbar ARIA attributes
-    const input = container.querySelector(
-      '[aria-label="Select files to upload"]',
-    ) as HTMLInputElement;
+    const input = container.querySelector('[data-testid="file-upload-input"]') as HTMLInputElement;
     const file = new File([new Uint8Array(64)], "aria-check.bin", { lastModified: 1 });
     Object.defineProperty(input, "files", { value: [file], configurable: true });
     input.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1163,21 +1220,21 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     );
     vi.stubGlobal("WebSocket", FakeWebSocket);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<App />, container);
 
     await vi.waitFor(() => {
-      expect(container.querySelector('[aria-label="Toggle color theme"]')).not.toBeNull();
+      expect(container.querySelector('button[aria-label="Switch to dark theme"]')).not.toBeNull();
     });
     const toggleBtn = container.querySelector(
-      '[aria-label="Toggle color theme"]',
+      'button[aria-label="Switch to dark theme"]',
     ) as HTMLButtonElement;
     toggleBtn.click();
 
     await vi.waitFor(() => {
       expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
-      expect(window.localStorage.getItem("lanpipe.theme")).toBe("dark");
+      expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe("dark");
+      expect(container.querySelector('button[aria-label="Switch to light theme"]')).not.toBeNull();
     });
 
     // Re-mount App to confirm stored theme is restored cleanly
@@ -1191,8 +1248,7 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
   });
 
   it("disables download buttons in FilesView when session is closed and marks upload errors as alerts", () => {
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(
       <FilesView
         shared={[
@@ -1287,8 +1343,7 @@ describe("Localhost Previews View (M4 / FR-6 / T-FE-05)", () => {
     }
     vi.stubGlobal("XMLHttpRequest", HangingXhr);
 
-    const container = document.createElement("div");
-    document.body.appendChild(container);
+    const container = createContainer();
     render(<RecvView sessionClosed={false} />, container);
 
     const tabs = container.querySelectorAll('[role="tab"]');

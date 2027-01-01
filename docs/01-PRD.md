@@ -81,7 +81,7 @@ Analysis of existing LAN sharing and developer utilities reveals five chronic fr
 ## 5. Product Scope & Explicit Non-Goals (v1.0)
 
 ### In Scope (v1.0)
-* Single self-contained Rust CLI binary for Linux, macOS, and Windows (x86_64 & ARM64).
+* Single self-contained Rust CLI binary with prebuilt release archives for Linux (`x86_64`), macOS (`aarch64`), and Windows (`x86_64`), plus source builds for other targets (`aarch64` Linux, `x86_64` macOS, etc.).
 * Embedded offline-capable responsive web UI (`< 100 KiB` gzipped).
 * Composable session modes: Send (files/folders), Drop (resumable uploads), Pipe Out (`stdin`), Pipe In (`recv` -> `stdout`), Scratchpad, and Localhost Reverse Proxy (`--proxy`).
 * Smart physical LAN NIC selection + interactive interface cycling + optional mDNS (`.local`).

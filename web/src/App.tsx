@@ -1,6 +1,5 @@
 import { useRef, useState } from "preact/hooks";
 import type { PrimaryTab } from "./api/client";
-import type { TusUploadItem } from "./api/tus";
 import { BrandMark, MoonIcon, SunIcon } from "./components/Icons";
 import { enabledTabs } from "./utils/tabs";
 import { useCountdown } from "./utils/useCountdown";
@@ -13,38 +12,39 @@ import { ProxyView } from "./views/ProxyView";
 import { RecvView } from "./views/RecvView";
 import { ScratchpadView } from "./views/ScratchpadView";
 
-export {
-  appendBoundedScratchItem,
-  MAX_SCRATCHPAD_ITEMS,
-  MAX_SCRATCHPAD_TOTAL_BYTES,
-} from "./utils/scratchpad";
-export { enabledTabs, type TabDescriptor } from "./utils/tabs";
-
 export function App() {
   const [activeTab, setActiveTab] = useState<PrimaryTab>("files");
+  const [scratchDraft, setScratchDraft] = useState("");
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const {
     session,
     bootError,
     connState,
+    closeReason,
     files,
     filesLoading,
     filesError,
     pipeLog,
     scratchItems,
     scratchError,
+    clearScratchError,
+    wsError,
+    clearWsError,
     socketRef,
     refreshSessionRef,
   } = useWorkspaceSession((manifest) => setActiveTab(manifest.primary_tab));
 
-  const { uploads, queueRef: uploadQueueRef } = useUploadQueue(session, connState, () =>
-    refreshSessionRef.current(),
+  const { uploads, enqueue, pause, resume, cancel, clearFinished } = useUploadQueue(
+    session,
+    connState,
+    () => refreshSessionRef.current(),
   );
   const countdown = useCountdown(session?.expires_at);
   const { isEffectiveDark, toggleTheme } = useTheme();
 
   const tabs = session ? enabledTabs(session.capabilities) : [];
+  const effectiveTab = tabs.some((t) => t.id === activeTab) ? activeTab : tabs[0]?.id;
 
   function handleTabKeyDown(e: KeyboardEvent, index: number) {
     if (tabs.length === 0) return;
@@ -62,6 +62,7 @@ export function App() {
     }
     e.preventDefault();
     const nextTab = tabs[nextIndex];
+    if (!nextTab) return;
     setActiveTab(nextTab.id);
     tabRefs.current[nextTab.id]?.focus();
   }
@@ -75,24 +76,26 @@ export function App() {
         Skip to content
       </a>
       <header class="topbar">
-        <div class={`topbar-inner ${activeTab === "pipe" ? "inner-wide" : ""}`}>
+        <div class={`topbar-inner ${effectiveTab === "pipe" ? "inner-wide" : ""}`}>
           <div class="brand-group">
             <span class="brand">
               <BrandMark />
               lanpipe
             </span>
             <span class="status-pill" aria-live="polite">
-              <span class={`status-dot ${connState}`} />
+              <span class={`status-dot ${connState}`} aria-hidden="true" />
               {statusLabel}
             </span>
-            {countdown && <span class="badge">Expires in {countdown}</span>}
+            {countdown && connState !== "closed" && (
+              <span class="badge">Expires in {countdown}</span>
+            )}
             {session?.read_only && <span class="badge badge-readonly">Read-Only</span>}
           </div>
           <div class="topbar-actions">
             <button
               type="button"
               class="icon-btn"
-              aria-label="Toggle color theme"
+              aria-label={isEffectiveDark ? "Switch to light theme" : "Switch to dark theme"}
               onClick={toggleTheme}
             >
               {isEffectiveDark ? <SunIcon /> : <MoonIcon />}
@@ -103,9 +106,9 @@ export function App() {
       </header>
 
       {session && tabs.length > 0 && (
-        <nav class="tabs">
+        <div class="tabs">
           <div
-            class={`tabs-inner ${activeTab === "pipe" ? "inner-wide" : ""}`}
+            class={`tabs-inner ${effectiveTab === "pipe" ? "inner-wide" : ""}`}
             role="tablist"
             aria-label="Workspace sections"
           >
@@ -118,10 +121,10 @@ export function App() {
                 }}
                 type="button"
                 role="tab"
-                aria-selected={activeTab === tab.id}
-                aria-controls={`panel-${tab.id}`}
-                tabIndex={activeTab === tab.id ? 0 : -1}
-                class={`tab-btn ${activeTab === tab.id ? "active" : ""}`}
+                aria-selected={effectiveTab === tab.id}
+                aria-controls={effectiveTab === tab.id ? `panel-${tab.id}` : undefined}
+                tabIndex={effectiveTab === tab.id ? 0 : -1}
+                class={`tab-btn ${effectiveTab === tab.id ? "active" : ""}`}
                 onClick={() => setActiveTab(tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, index)}
               >
@@ -129,7 +132,7 @@ export function App() {
               </button>
             ))}
           </div>
-        </nav>
+        </div>
       )}
 
       {connState === "reconnecting" && session && (
@@ -138,35 +141,63 @@ export function App() {
         </div>
       )}
 
-      {connState === "closed" && (
-        <div class="banner error" role="alert">
-          Session ended on host.
+      {connState === "closed" &&
+        (closeReason === "recv_complete" || closeReason === "once_complete" ? (
+          <div class="banner info" role="status">
+            {closeReason === "recv_complete"
+              ? "Transfer complete — session closed."
+              : "Single-transfer session complete."}
+          </div>
+        ) : (
+          <div class="banner error" role="alert">
+            Session ended on host.
+          </div>
+        ))}
+
+      {wsError && (
+        <div class="banner error banner-dismissible" role="alert">
+          <span>{wsError}</span>
+          <button type="button" class="btn btn-secondary" onClick={clearWsError}>
+            Dismiss
+          </button>
         </div>
       )}
 
       <main
         id="main-content"
         tabIndex={-1}
-        class={`content ${activeTab === "pipe" ? "content-wide" : ""}`}
+        class={`content ${effectiveTab === "pipe" ? "content-wide" : ""}`}
       >
         {bootError ? (
           <div class="empty-state" role="alert">
-            {bootError}
+            <h1>Session unavailable</h1>
+            <p>{bootError}</p>
+            <button type="button" class="btn btn-primary" onClick={() => window.location.reload()}>
+              Reload
+            </button>
           </div>
         ) : !session ? (
-          <div class="empty-state">Connecting to lanpipe session…</div>
+          <div class="empty-state" role="status">
+            <h1 class="sr-only">lanpipe</h1>
+            Connecting to lanpipe session…
+          </div>
         ) : session.capabilities.recv ? (
           <RecvView sessionClosed={connState === "closed"} />
+        ) : !effectiveTab ? (
+          <div class="empty-state">
+            <h1>lanpipe Workspace</h1>
+            <p>No workspace tools are enabled in this session.</p>
+          </div>
         ) : (
           <>
             <h1 class="sr-only">lanpipe Workspace</h1>
             <div
-              id={`panel-${activeTab}`}
+              id={`panel-${effectiveTab}`}
               role="tabpanel"
-              aria-labelledby={`tab-${activeTab}`}
-              class={activeTab === "pipe" ? "pipe-panel-host" : undefined}
+              aria-labelledby={`tab-${effectiveTab}`}
+              class={effectiveTab === "pipe" ? "pipe-panel-host" : undefined}
             >
-              {activeTab === "files" ? (
+              {effectiveTab === "files" ? (
                 <FilesView
                   shared={files.shared}
                   received={files.received}
@@ -179,13 +210,13 @@ export function App() {
                   loading={filesLoading}
                   error={filesError}
                   uploads={uploads}
-                  onEnqueue={(items: TusUploadItem[]) => uploadQueueRef.current?.enqueue(items)}
-                  onPause={(id: string) => uploadQueueRef.current?.pause(id)}
-                  onResume={(id: string) => uploadQueueRef.current?.resume(id)}
-                  onCancel={(id: string) => uploadQueueRef.current?.cancel(id)}
-                  onClearFinished={() => uploadQueueRef.current?.clearFinished()}
+                  onEnqueue={enqueue}
+                  onPause={pause}
+                  onResume={resume}
+                  onCancel={cancel}
+                  onClearFinished={clearFinished}
                 />
-              ) : activeTab === "scratchpad" ? (
+              ) : effectiveTab === "scratchpad" ? (
                 <ScratchpadView
                   items={scratchItems}
                   maxItemBytes={session.limits.max_scratchpad_item_bytes}
@@ -193,12 +224,21 @@ export function App() {
                   sessionClosed={connState === "closed"}
                   actionsDisabled={connState !== "live"}
                   error={scratchError}
-                  onAdd={(text) => socketRef.current?.sendScratchpadAdd(text) ?? false}
+                  draft={scratchDraft}
+                  onDraftChange={(next) => {
+                    setScratchDraft(next);
+                    if (scratchError) clearScratchError();
+                  }}
+                  onAdd={(text) => {
+                    const ok = socketRef.current?.sendScratchpadAdd(text) ?? false;
+                    if (ok && scratchError) clearScratchError();
+                    return ok;
+                  }}
                   onDelete={(id) => {
                     socketRef.current?.sendScratchpadDelete(id);
                   }}
                 />
-              ) : activeTab === "pipe" ? (
+              ) : effectiveTab === "pipe" ? (
                 <PipeView logState={pipeLog} sessionClosed={connState === "closed"} />
               ) : (
                 <ProxyView proxies={session.proxies} sessionClosed={connState === "closed"} />

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -8,10 +9,15 @@ use crate::net::diag::NO_CONNECTION_HINT_DELAY;
 use crate::net::interfaces::format_host_ip;
 use crate::net::qr::{build_join_url, format_mode_labels, render_qr_string};
 use crate::net::tty::sanitize_terminal_label;
+use crate::scratchpad::ScratchpadStore;
 use crate::state::{AppState, ProxyStatus, ServerEvent};
 use crate::transfer::ActiveUploadSnapshot;
 
 pub const MAX_RECENT_EVENTS: usize = 20;
+
+/// Cached rendered QR payload keyed by join URL: `(join_url, lines, error)`.
+pub type CachedQr = (String, Arc<[String]>, Option<String>);
+
 /// Pure read-only snapshot rendered by [`super::render_dashboard`].
 #[derive(Debug, Clone)]
 pub struct TuiSnapshot {
@@ -25,7 +31,8 @@ pub struct TuiSnapshot {
     pub can_cycle_nic: bool,
     pub join_url: String,
     pub mdns_url: Option<String>,
-    pub qr_lines: Vec<String>,
+    pub qr_lines: Arc<[String]>,
+    pub qr_error: Option<String>,
     pub no_qr: bool,
     pub ttl_remaining: Option<String>,
     pub peers: Vec<PeerInfo>,
@@ -36,6 +43,7 @@ pub struct TuiSnapshot {
     pub proxies: Vec<ProxyStatus>,
     pub recent_events: Vec<String>,
     pub show_no_conn_hint: bool,
+    pub show_wsl2_warning: bool,
 }
 
 impl TuiSnapshot {
@@ -44,9 +52,10 @@ impl TuiSnapshot {
         state: &AppState,
         workspace_port: u16,
         mdns_host: Option<&str>,
-        recent_events: &[String],
+        recent_events: &VecDeque<String>,
         elapsed: Duration,
-        cached_qr: &mut Option<(String, Vec<String>)>,
+        cached_qr: &mut Option<CachedQr>,
+        show_wsl2_warning: bool,
     ) -> Self {
         let caps = state.config.capabilities;
         let modes = format_mode_labels(
@@ -55,15 +64,17 @@ impl TuiSnapshot {
             state.config.proxies.len(),
         );
 
-        let active_ip = state.network.active_ip();
+        let (active_ip, _, nic_index) = state.network.active_snapshot();
         let host = format_host_ip(active_ip);
-        let iface_name = state
-            .network
-            .active_candidate()
-            .map_or("bind", |c| c.name.as_str());
+        let fallback_label = if active_ip.is_loopback() && state.config.bind_ip.is_unspecified() {
+            "loopback"
+        } else {
+            "bind"
+        };
+        let iface_name =
+            sanitize_terminal_label(state.network.active_iface_name().unwrap_or(fallback_label));
         let active_iface = format!("{iface_name} ({host}:{workspace_port})");
-        let nic_count = state.network.candidates().len();
-        let nic_index = state.network.active_index();
+        let nic_count = state.network.candidate_count();
         let can_cycle_nic = state.config.bind_ip.is_unspecified() && nic_count > 1;
 
         let join_url = build_join_url(
@@ -77,22 +88,27 @@ impl TuiSnapshot {
             format!("{scheme}://{h}:{workspace_port}")
         });
 
-        let qr_lines = if state.config.no_qr {
-            Vec::new()
+        let (qr_lines, qr_error): (Arc<[String]>, Option<String>) = if state.config.no_qr {
+            (Arc::from([]), None)
         } else {
             let matches_cache = cached_qr
                 .as_ref()
-                .is_some_and(|(cached_url, _)| cached_url == &join_url);
+                .is_some_and(|(cached_url, _, _)| cached_url == &join_url);
             if !matches_cache {
-                let rendered = render_qr_string(&join_url)
-                    .map(|raw| raw.lines().map(str::to_owned).collect::<Vec<_>>())
-                    .unwrap_or_else(|err| vec![format!("(QR unavailable: {err})")]);
-                *cached_qr = Some((join_url.clone(), rendered));
+                let (rendered, err_msg): (Arc<[String]>, Option<String>) =
+                    match render_qr_string(&join_url) {
+                        Ok(raw) => (
+                            raw.lines().map(str::to_owned).collect::<Vec<_>>().into(),
+                            None,
+                        ),
+                        Err(err) => (Arc::from([]), Some(format!("QR unavailable: {err}"))),
+                    };
+                *cached_qr = Some((join_url.clone(), rendered, err_msg));
             }
             cached_qr
                 .as_ref()
-                .map(|(_, lines)| lines.clone())
-                .unwrap_or_default()
+                .map(|(_, lines, err)| (Arc::clone(lines), err.clone()))
+                .unwrap_or_else(|| (Arc::from([]), None))
         };
 
         let ttl_remaining = state.config.expires_at.map(|exp| {
@@ -114,8 +130,8 @@ impl TuiSnapshot {
             .map(|u| u.active_upload_snapshots())
             .unwrap_or_default();
         let received_count = state.received_files.read().len();
-        let shared_count = state.resources.list_descriptors().len();
-        let scratchpad_count = state.scratchpad.as_ref().map_or(0, |s| s.snapshot().len());
+        let shared_count = state.resources.len();
+        let scratchpad_count = state.scratchpad.as_ref().map_or(0, ScratchpadStore::len);
         let proxies = state.proxies.read().clone();
         let show_no_conn_hint =
             elapsed >= NO_CONNECTION_HINT_DELAY && !state.auth.has_any_peer_connected();
@@ -132,6 +148,7 @@ impl TuiSnapshot {
             join_url,
             mdns_url,
             qr_lines,
+            qr_error,
             no_qr: state.config.no_qr,
             ttl_remaining,
             peers,
@@ -140,8 +157,9 @@ impl TuiSnapshot {
             shared_count,
             scratchpad_count,
             proxies,
-            recent_events: recent_events.to_vec(),
+            recent_events: recent_events.iter().cloned().collect(),
             show_no_conn_hint,
+            show_wsl2_warning,
         }
     }
 }
