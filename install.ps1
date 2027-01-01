@@ -216,14 +216,15 @@ param(
             }
 
             $destExe = Join-Path $InstallDir 'lanpipe.exe'
-            $stagingExe = Join-Path $InstallDir ("lanpipe.exe.new." + [Guid]::NewGuid().ToString('N'))
+            $stagingExe = Join-Path $InstallDir ("lanpipe.new." + [Guid]::NewGuid().ToString('N') + ".exe")
             $backupExe = Join-Path $InstallDir ("lanpipe.exe.old." + [Guid]::NewGuid().ToString('N'))
 
             try {
                 Copy-Item -LiteralPath $sourceExe -Destination $stagingExe -Force
                 # Smoke-test staged binary BEFORE replacing any existing install or modifying PATH.
+                $global:LASTEXITCODE = $null
                 $versionOutput = & $stagingExe --version
-                if ($LASTEXITCODE -ne 0) {
+                if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) {
                     throw "Downloaded binary failed '--version' check (exit code $LASTEXITCODE); existing installation was left untouched."
                 }
                 $movedOld = $false
