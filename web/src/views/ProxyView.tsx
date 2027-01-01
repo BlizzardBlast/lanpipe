@@ -62,7 +62,7 @@ export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
                       aria-label={`Open ${proxy.name} preview in new tab`}
                       disabled
                     >
-                      Open Preview ↗
+                      Open Preview <span aria-hidden="true">↗</span>
                     </button>
                   ) : (
                     <a
@@ -72,18 +72,26 @@ export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
                       rel="noopener noreferrer"
                       aria-label={`Open ${proxy.name} preview in new tab`}
                     >
-                      Open Preview ↗
+                      Open Preview <span aria-hidden="true">↗</span>
                     </a>
                   )}
                   <button
                     type="button"
                     class="btn btn-secondary"
                     aria-label={
-                      copiedKey === key ? `Copied ${proxy.name} URL` : `Copy ${proxy.name} URL`
+                      copiedKey === key
+                        ? `Copied URL for ${proxy.name}`
+                        : `Copy URL for ${proxy.name}`
                     }
                     onClick={() => void copy(key, url)}
                   >
-                    {copiedKey === key ? "Copied ✓" : "Copy URL"}
+                    {copiedKey === key ? (
+                      <>
+                        Copied <span aria-hidden="true">✓</span>
+                      </>
+                    ) : (
+                      "Copy URL"
+                    )}
                   </button>
                 </div>
               </article>
@@ -91,6 +99,10 @@ export function ProxyView({ proxies, sessionClosed }: ProxyViewProps) {
           })}
         </div>
       )}
+
+      <span class="sr-only" aria-live="polite">
+        {copiedKey ? `URL copied to clipboard (${copiedKey})` : ""}
+      </span>
 
       <CopyFallbackDialog text={fallbackText} onClose={dismissFallback} />
     </div>

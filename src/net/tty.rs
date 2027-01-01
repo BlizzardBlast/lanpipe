@@ -22,14 +22,24 @@ pub enum KeyAction {
 }
 
 /// Sanitizes untrusted peer/upload-supplied labels before displaying them in a terminal
-/// or Ratatui dashboard (`CR-P1-001`), neutralizing ASCII and C1 control/escape characters.
+/// or Ratatui dashboard (`CR-P1-001`), neutralizing ASCII, C1 control/escape, and Unicode
+/// bidirectional override/isolate characters.
 #[must_use]
 pub fn sanitize_terminal_label(raw: &str) -> String {
     raw.chars()
         .filter_map(|ch| {
-            if matches!(ch, '\r' | '\n' | '\t') {
+            if matches!(ch, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
                 Some(' ')
-            } else if ch.is_control() {
+            } else if ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
                 None
             } else {
                 Some(ch)
@@ -43,13 +53,22 @@ pub fn is_raw_mode_active() -> bool {
     RAW_MODE_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Writes a single line to `stderr`, using CRLF when raw mode is active on Unix so lines
-/// never staircase across the terminal (`CR-P1-002`).
+/// Writes a single line to `stderr`, suppressing while the alternate-screen TUI owns it
+/// and normalizing `\n` -> `\r\n` when raw mode is active on Unix (`CR-P1-002`).
 pub fn write_stderr_line(msg: &str) {
+    if crate::tui::is_tui_active() {
+        return;
+    }
     let stderr = io::stderr();
     let mut handle = stderr.lock();
     if is_raw_mode_active() {
-        let _ = write!(handle, "{msg}\r\n");
+        for (i, line) in msg.split('\n').enumerate() {
+            if i > 0 {
+                let _ = handle.write_all(b"\r\n");
+            }
+            let _ = handle.write_all(line.strip_suffix('\r').unwrap_or(line).as_bytes());
+        }
+        let _ = handle.write_all(b"\r\n");
     } else {
         let _ = writeln!(handle, "{msg}");
     }
@@ -104,9 +123,9 @@ impl RawModeGuard {
         }
         f();
         if self.active {
-            if enable_raw_mode().is_ok() {
-                RAW_MODE_ACTIVE.store(true, Ordering::Release);
-            } else {
+            RAW_MODE_ACTIVE.store(true, Ordering::Release);
+            if enable_raw_mode().is_err() {
+                RAW_MODE_ACTIVE.store(false, Ordering::Release);
                 self.active = false;
             }
         }
@@ -116,10 +135,60 @@ impl RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         if self.active {
-            RAW_MODE_ACTIVE.store(false, Ordering::Release);
             let _ = disable_raw_mode();
+            RAW_MODE_ACTIVE.store(false, Ordering::Release);
         }
     }
+}
+
+/// Failsafe terminal restoration invoked before process exit in case a background
+/// task holding `RawModeGuard` or `TerminalGuard` timed out during shutdown.
+pub fn ensure_terminal_restored() {
+    if crate::tui::is_tui_active() {
+        let mut stderr = io::stderr();
+        let _ = crossterm::execute!(
+            stderr,
+            crossterm::cursor::Show,
+            crossterm::terminal::LeaveAlternateScreen
+        );
+        let _ = stderr.flush();
+        crate::tui::clear_tui_active();
+    }
+    if is_raw_mode_active() {
+        let _ = disable_raw_mode();
+        RAW_MODE_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Formats sanitized `"Preview [...]: <url> -> <target>"` summary lines for `stderr`.
+#[must_use]
+pub fn format_proxy_summary_lines(state: &AppState, active_ip: std::net::IpAddr) -> Vec<String> {
+    let scheme = if state.config.tls { "https" } else { "http" };
+    let host = crate::net::interfaces::format_host_ip(active_ip);
+    let proxies: Vec<(String, u16, String, u16)> = state
+        .proxies
+        .read()
+        .iter()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.lan_port,
+                p.upstream_host.clone(),
+                p.upstream_port,
+            )
+        })
+        .collect();
+    proxies
+        .into_iter()
+        .map(|(name, lan_port, up_host, up_port)| {
+            let safe_name = sanitize_terminal_label(&name);
+            let safe_target = crate::net::interfaces::format_host_port(
+                &sanitize_terminal_label(&up_host),
+                up_port,
+            );
+            format!("Preview [{safe_name}]: {scheme}://{host}:{lan_port}/ -> {safe_target}")
+        })
+        .collect()
 }
 
 #[must_use]
@@ -135,7 +204,11 @@ pub fn can_read_interactive_keys() -> bool {
     }
     #[cfg(not(windows))]
     {
-        true
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_ok()
     }
 }
 
@@ -145,19 +218,21 @@ pub fn spawn_plain_nic_switcher(
     state: Arc<AppState>,
     workspace_port: u16,
     mdns_host: Option<String>,
-) {
+    interactive_tty: bool,
+    on_switch: Option<Arc<dyn Fn(std::net::IpAddr) + Send + Sync>>,
+) -> Option<tokio::task::JoinHandle<()>> {
     if state.config.quiet
-        || state.config.tui
+        || crate::tui::is_tui_active()
         || !state.config.bind_ip.is_unspecified()
-        || state.network.candidates().len() <= 1
-        || !can_read_interactive_keys()
+        || state.network.candidate_count() <= 1
+        || !interactive_tty
     {
-        return;
+        return None;
     }
 
     let cancel = state.lifecycle.cancel_token();
     let tracker = state.lifecycle.tracker().clone();
-    tracker.spawn_blocking(move || {
+    Some(tracker.spawn_blocking(move || {
         let Ok(mut raw_guard) = RawModeGuard::enter() else {
             return;
         };
@@ -167,10 +242,13 @@ pub fn spawn_plain_nic_switcher(
                 Ok(true) => match event::read() {
                     Ok(Event::Key(key)) => match map_key_event(key, false) {
                         KeyAction::CycleNic => {
-                            let _ = state.network.cycle_next();
-                            let active_ip = state.network.active_ip();
-                            let active_iface =
-                                state.network.active_candidate().map(|c| c.name.as_str());
+                            let Some(active_ip) = state.network.cycle_next_ip() else {
+                                continue;
+                            };
+                            let active_iface = state.network.active_iface_name();
+                            if let Some(ref cb) = on_switch {
+                                cb(active_ip);
+                            }
                             let join_url = build_join_url(
                                 state.config.tls,
                                 active_ip,
@@ -183,11 +261,15 @@ pub fn spawn_plain_nic_switcher(
                                 active_iface,
                                 workspace_port,
                                 &join_url,
-                                state.network.candidates().len(),
+                                state.network.candidate_count(),
                             )
                             .with_mdns_host(mdns_host.as_deref());
+                            let summary_lines = format_proxy_summary_lines(&state, active_ip);
                             raw_guard.suspend_during(|| {
                                 let _ = print_nic_switch_banner_stderr(&banner);
+                                for line in &summary_lines {
+                                    write_stderr_line(line);
+                                }
                             });
                         }
                         KeyAction::Quit => {
@@ -205,7 +287,7 @@ pub fn spawn_plain_nic_switcher(
                 Err(_) => break,
             }
         }
-    });
+    }))
 }
 
 #[cfg(test)]

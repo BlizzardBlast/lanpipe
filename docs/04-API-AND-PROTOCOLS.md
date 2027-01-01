@@ -17,8 +17,8 @@
     }
   }
   ```
-* **Standard Error Codes:** `UNAUTHORIZED`, `FORBIDDEN_READ_ONLY`, `FORBIDDEN_ORIGIN`, `NOT_FOUND`, `BAD_PATH`, `CONFLICT_POLICY_REJECT`, `RECV_ALREADY_CLAIMED`, `QUOTA_EXCEEDED`, `PAYLOAD_TOO_LARGE`, `OFFSET_MISMATCH`, `REQUEST_TIMEOUT` (`408`, stalled `tus` `PATCH` body with no bytes for `60 s`; clients re-`HEAD` and resume), `TOO_MANY_REQUESTS` (`429`, `/ws` concurrent connection cap of `64` per session, or `/join` throttle), `INTERNAL_ERROR` (generic message only; panic and I/O details are logged to host `stderr`, never returned).
-  * **Fetch Metadata (CSRF defense-in-depth):** Mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) and `/ws` upgrades carrying `Sec-Fetch-Site: cross-site` are rejected with `403 FORBIDDEN_ORIGIN` on both Workspace and Proxy listeners. `same-origin`, `same-site`, `none`, and absent headers (CLI clients) are allowed; `Origin`, when present, is still validated against the exact allowlist.
+* **Standard Error Codes:** `UNAUTHORIZED`, `FORBIDDEN_READ_ONLY`, `FORBIDDEN_ORIGIN`, `BAD_REQUEST` (`400`), `NOT_FOUND`, `BAD_PATH`, `CONFLICT_POLICY_REJECT`, `RECV_ALREADY_CLAIMED`, `PRECONDITION_FAILED` (`412`, missing/unsupported/duplicate `Tus-Resumable`), `QUOTA_EXCEEDED`, `PAYLOAD_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE` (`415`), `OFFSET_MISMATCH`, `REQUEST_TIMEOUT` (`408`, stalled `tus` `PATCH` body with no bytes for `60 s`; clients re-`HEAD` and resume), `TOO_MANY_REQUESTS` (`429`, `/ws` concurrent connection cap of `64` per session, or `/join` throttle), `INSUFFICIENT_STORAGE` (`507`), `INTERNAL_ERROR` (generic message only; panic and I/O details are logged to host `stderr`, never returned).
+  * **Fetch Metadata (CSRF defense-in-depth):** Mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) and `/ws` upgrades carrying `Sec-Fetch-Site: cross-site` or `Sec-Fetch-Site: same-site` are rejected with `403 FORBIDDEN_ORIGIN` on both Workspace and Proxy listeners (so a proxied dev app on another port of the same LAN IP cannot mutate Workspace APIs). `same-origin`, `none`, and absent headers (CLI clients) are allowed; `Origin`, when present, is still validated against the exact allowlist.
 * **Session Cookie:** `lanpipe_sid=<peer_id>.<issued_unix>.<hmac_sha256_b64url>`
   * Attributes: `HttpOnly; SameSite=Lax; Path=/` (+ `Secure` when `--tls` is active).
   * Scope: Host-only (no `Domain` attribute), which RFC 6265 shares automatically across all ports on the same host IP (enabling seamless Workspace + Proxy auth).
@@ -28,7 +28,7 @@
 ## 2. Authentication & Session Endpoints
 
 ### `GET /join?t=<CAPABILITY_TOKEN>`
-* **Throttling:** After `10` missing/invalid tokens from the same client IP within `60 s`, `/join` returns a branded HTML `429 Too Many Requests` with `Retry-After: 60` and `Cache-Control: no-store` (even for valid tokens) until the window expires. A successful join clears the counter. At most `4096` client IPs are tracked.
+* **Throttling:** After `10` missing/invalid tokens from the same client IP within `60 s`, `/join` returns a branded HTML `429 Too Many Requests` with a dynamic `Retry-After` header (`1..=60` remaining window seconds) and `Cache-Control: no-store` (even for valid tokens) until the window expires. A successful join clears the counter. At most `4096` client IPs are tracked.
 * **Auth:** Public (validated via query parameter `t`).
 * **Behavior:**
   1. Constant-time compare `t` against `AppState.auth.session_secret_b64url`.
@@ -63,6 +63,7 @@
       "max_upload_bytes": 5368709120,
       "remaining_upload_bytes": 5368709120,
       "max_scratchpad_item_bytes": 65536,
+      "pipe_buffer_lines": 5000,
       "on_conflict": "rename"
     },
     "proxies": [
@@ -75,7 +76,7 @@
     ]
   }
   ```
-  * **`primary_tab` resolution order:** `"recv"` (if `recv` mode) -> `"pipe"` (if `pipe_out` and no `send`/`drop`) -> `"proxy"` (if only `proxy`) -> `"files"` (if `send` or `drop`) -> `"scratchpad"`.
+  * **`primary_tab` resolution order:** `"recv"` (if `recv` mode) -> `"pipe"` (if `pipe_out` and no `send`/`drop`) -> `"proxy"` (if `proxy` and no `send`/`drop`/`pipe_out`) -> `"files"` (if `send` or `drop`) -> `"scratchpad"`.
 
 ---
 
@@ -107,6 +108,7 @@
     ],
     "received": [
       {
+        "id": "d_9a8b7c6d5e4f3g2h",
         "name": "crash-recording.mp4",
         "rel_path": "crash-recording.mp4",
         "size": 124910293,
@@ -116,15 +118,16 @@
     ]
   }
   ```
-  *Note: `received` items are metadata records for UI feedback; downloading uploaded items is NOT enabled unless the drop directory was also explicitly passed as a Send path (`SEC-2`).*
+  *Note: Completed drop-zone uploads are registered under opaque `d_` IDs so peers can re-download them safely as `application/octet-stream` attachments (`X-Content-Type-Options: nosniff`); arbitrary filesystem paths remain inaccessible (`SEC-2`).*
 
 ### `GET /api/files/{id}` (and `HEAD /api/files/{id}`)
 * **Auth:** Cookie required.
 * **When `kind == "file"`:**
-  * Supports RFC 9110 single byte-range requests (`Range: bytes=START-END`, `bytes=START-`, `bytes=-SUFFIX`).
-  * Returns `200 OK` (full) or `206 Partial Content` (range) or `416 Range Not Satisfiable` with `Content-Range: bytes */<total>`.
+  * Supports RFC 9110 single byte-range requests (`Range: bytes=START-END`, `bytes=START-`, `bytes=-SUFFIX`) and strong `If-Range` validation. Invalid `Range` syntax falls back to `200 OK` (full body); syntactically valid out-of-bounds ranges return `416 Range Not Satisfiable` with `Content-Range: bytes */<total>`.
+  * Returns `200 OK` (full), `206 Partial Content` (range), or `416 Range Not Satisfiable`.
   * Headers:
     * `Accept-Ranges: bytes`
+    * `ETag` and `Last-Modified`
     * `Content-Type: <detected MIME or application/octet-stream>` (received drop-zone files with `d_` IDs are always served as `application/octet-stream`)
     * `Content-Disposition: attachment; filename="<ascii-safe>"; filename*=UTF-8''<rfc5987-encoded>`
     * `X-Content-Type-Options: nosniff`
@@ -171,6 +174,7 @@ All `/api/uploads*` endpoints require valid `lanpipe_sid` cookie, valid `Origin`
   * `Tus-Resumable: 1.0.0`
   * `Upload-Offset: <committed_bytes>`
   * `Upload-Length: <total_bytes>`
+  * `Upload-Metadata: <original metadata>` (echoed when present)
   * `Cache-Control: no-store`
 * **If unknown/expired:** `404 Not Found`.
 
@@ -191,7 +195,7 @@ All `/api/uploads*` endpoints require valid `lanpipe_sid` cookie, valid `Origin`
 
 ### `DELETE /api/uploads/{upload_id}` (Termination)
 * **Behavior:** Acquire `write_lock`, remove upload session, delete `.part` file, release reserved quota bytes.
-* **Response `204 No Content`** with `Tus-Resumable: 1.0.0`.
+* **Response `204 No Content`** with `Tus-Resumable: 1.0.0` (or `404 Not Found` if unknown/already finalized).
 
 ---
 
@@ -215,7 +219,7 @@ All `/api/uploads*` endpoints require valid `lanpipe_sid` cookie, valid `Origin`
 
 * **Auth:** Cookie `lanpipe_sid` + strict `Origin` check (`SEC-4`).
 * **Framing:** UTF-8 JSON text frames using a tagged envelope: `{"type": "<event_name>", "payload": { ... }}`.
-* **Max Inbound Frame Size:** `128 KiB` (larger frames close socket with `1009 Message Too Big`).
+* **Max Inbound Frame Size:** `256 KiB` (larger frames close socket with `1009 Message Too Big`).
 
 ### Server -> Client Messages
 
@@ -226,12 +230,14 @@ All `/api/uploads*` endpoints require valid `lanpipe_sid` cookie, valid `Origin`
 | `pipe_chunk` | `{"frames": [{"seq": 102, "ts_ms": 1765941200456, "text": "..."}]}` | Live batched stdout/stderr lines (batched up to 25 ms or 32 frames to reduce mobile JS wakeups). |
 | `pipe_lagged` | `{"skipped_frames": 1420}` | When subscriber receives `RecvError::Lagged(n)` (`FR-4.3`). |
 | `pipe_eof` | `{"total_frames": 8412}` | When host `stdin` reaches EOF. |
+| `files_sync` | `{"received": [...]}` | Sent on `events` broadcast lag to re-sync recently received uploads. |
 | `scratchpad_sync` | `{"items": [{"id": "s_01", "text": "...", "author": "Host", "ts": "ISO-8601"}]}` | On connect when Scratchpad is active. |
-| `scratchpad_added` | `{"item": {"id": "s_02", "text": "...", "author": "iPhone Safari", "ts": "ISO-8601"}}` | Whenever any peer or host adds a scratchpad item. |
+| `scratchpad_added` | `{"item": {"id": "s_02", "text": "...", "author": "iPhone Safari", "ts": "ISO-8601"}}` | Whenever any peer adds a scratchpad item. |
 | `scratchpad_deleted` | `{"id": "s_02"}` | Whenever an item is deleted. |
 | `files_updated` | `{"received": {...}}` | When a `tus` upload finishes finalization. |
 | `proxy_health` | `{"name": "web", "lan_port": 49153, "online": true}` | When a proxied upstream changes reachability. |
-| `session_closing` | `{"reason": "ttl_expired \| idle_timeout \| once_complete \| host_signal \| recv_complete", "grace_ms": 5000}` | Immediately on graceful shutdown initiation. |
+| `session_closing` | `{"reason": "ttl_expired \| idle_timeout \| once_complete \| host_signal \| recv_complete \| recv_error", "grace_ms": 5000}` | Immediately on graceful shutdown initiation. |
+| `pong` | `{"ts_ms": 1765941205000}` | Reply to client `ping` heartbeat. |
 | `error` | `{"code": "FORBIDDEN_READ_ONLY \| PAYLOAD_TOO_LARGE \| INVALID_MESSAGE", "message": "..."}` | In response to an invalid client frame. |
 
 ### Client -> Server Messages

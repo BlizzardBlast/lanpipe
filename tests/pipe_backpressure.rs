@@ -1,6 +1,5 @@
-use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,6 +8,9 @@ use futures_util::StreamExt;
 use reqwest::header::{COOKIE, SET_COOKIE, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -186,9 +188,14 @@ async fn concurrent_producer_late_join_handoff_has_zero_gaps_or_duplicates() {
     let hub = server.state.pipe.as_ref().expect("pipe hub active").clone();
 
     let producer_hub = Arc::clone(&hub);
+    let started = Arc::new(Notify::new());
+    let started_tx = Arc::clone(&started);
     let producer = tokio::spawn(async move {
         for i in 1..=2_500_u64 {
             producer_hub.push_line(format!("stream-{i}"));
+            if i == 50 {
+                started_tx.notify_one();
+            }
             if i % 25 == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -196,8 +203,10 @@ async fn concurrent_producer_late_join_handoff_has_zero_gaps_or_duplicates() {
         producer_hub.mark_eof();
     });
 
-    // Give producer a head start so WS joins mid-stream.
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    // Wait deterministically until producer has emitted initial lines so WS joins mid-stream.
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("producer did not emit initial lines");
 
     let client = raw_client();
     let cookie = join_cookie(&client, &server.base_url(), server.state.auth.join_token()).await;
@@ -238,7 +247,7 @@ async fn concurrent_producer_late_join_handoff_has_zero_gaps_or_duplicates() {
     let first = seen_seqs[0];
     let expected: Vec<u64> = (first..=2_500).collect();
     assert_eq!(seen_seqs, expected);
-    assert!(!backlog_eof || first <= 2_500);
+    let _ = backlog_eof;
 
     server.shutdown().await;
 }
@@ -338,6 +347,7 @@ async fn cli_binary_pipe_out_streams_stdin_writes_zero_stdout_and_stays_alive_af
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("spawn lanpipe in pipe out mode");
 
@@ -345,16 +355,22 @@ async fn cli_binary_pipe_out_streams_stdin_writes_zero_stdout_and_stays_alive_af
         let mut child_stdin = child.stdin.take().expect("piped stdin");
         child_stdin
             .write_all(b"hello from pipe\r\n\x1b[32mgreen ansi\x1b[0m\n")
+            .await
             .expect("write stdin");
+        child_stdin.flush().await.expect("flush stdin");
         // Dropping `child_stdin` closes pipe -> EOF.
     }
 
     let stderr = child.stderr.take().expect("stderr");
     let mut stderr_reader = BufReader::new(stderr);
     let mut join_url = String::new();
-    stderr_reader
-        .read_line(&mut join_url)
-        .expect("read quiet join URL from stderr");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stderr_reader.read_line(&mut join_url),
+    )
+    .await
+    .expect("timed out reading quiet join URL from stderr")
+    .expect("read quiet join URL from stderr");
     let join_url = join_url.trim().to_owned();
     assert!(
         join_url.starts_with("http://127.0.0.1:"),
@@ -438,24 +454,20 @@ async fn cli_binary_pipe_out_streams_stdin_writes_zero_stdout_and_stays_alive_af
 
     // Server must remain alive after EOF until `--ttl 3s` expires, then exit 0 with empty stdout.
     let mut child_stdout = child.stdout.take().expect("stdout");
-    let status = tokio::task::spawn_blocking(move || {
+    let (status, out_bytes) = tokio::time::timeout(Duration::from_secs(8), async {
         let mut stderr_tail = String::new();
-        let _ = stderr_reader.read_to_string(&mut stderr_tail);
+        let _ = stderr_reader.read_to_string(&mut stderr_tail).await;
         let mut out_bytes = Vec::new();
-        let _ = child_stdout.read_to_end(&mut out_bytes);
-        let status = child.wait().expect("wait child");
+        let _ = child_stdout.read_to_end(&mut out_bytes).await;
+        let status = child.wait().await.expect("wait child");
         (status, out_bytes)
     })
     .await
-    .expect("wait task");
+    .expect("lanpipe did not exit after TTL");
 
+    assert!(status.success(), "expected clean TTL exit, got {status:?}");
     assert!(
-        status.0.success(),
-        "expected clean TTL exit, got {:?}",
-        status.0
-    );
-    assert!(
-        status.1.is_empty(),
+        out_bytes.is_empty(),
         "stdout must be strictly empty in pipe_out mode (ADR-006)"
     );
 }
@@ -477,6 +489,7 @@ async fn cli_binary_pipe_out_exits_promptly_on_ttl_while_stdin_remains_open() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("spawn lanpipe with open stdin");
 
@@ -484,41 +497,41 @@ async fn cli_binary_pipe_out_exits_promptly_on_ttl_while_stdin_remains_open() {
     let mut child_stdin = child.stdin.take().expect("piped stdin");
     child_stdin
         .write_all(b"still open\n")
+        .await
         .expect("write initial line");
-    child_stdin.flush().expect("flush initial line");
+    child_stdin.flush().await.expect("flush initial line");
 
     let stderr = child.stderr.take().expect("stderr");
     let mut stderr_reader = BufReader::new(stderr);
     let mut join_url = String::new();
-    stderr_reader
-        .read_line(&mut join_url)
-        .expect("read join URL from stderr");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stderr_reader.read_line(&mut join_url),
+    )
+    .await
+    .expect("timed out reading join URL from stderr")
+    .expect("read join URL from stderr");
     assert!(join_url.trim().starts_with("http://127.0.0.1:"));
 
     let mut child_stdout = child.stdout.take().expect("stdout");
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || {
-            let mut stderr_tail = String::new();
-            let _ = stderr_reader.read_to_string(&mut stderr_tail);
-            let mut out_bytes = Vec::new();
-            let _ = child_stdout.read_to_end(&mut out_bytes);
-            let status = child.wait().expect("wait child");
-            (status, out_bytes)
-        }),
-    )
+    let (status, out_bytes) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stderr_tail = String::new();
+        let _ = stderr_reader.read_to_string(&mut stderr_tail).await;
+        let mut out_bytes = Vec::new();
+        let _ = child_stdout.read_to_end(&mut out_bytes).await;
+        let status = child.wait().await.expect("wait child");
+        (status, out_bytes)
+    })
     .await
-    .expect("lanpipe hung during shutdown while stdin remained open")
-    .expect("wait task");
+    .expect("lanpipe hung during shutdown while stdin remained open");
 
     drop(child_stdin);
     assert!(
-        result.0.success(),
-        "expected clean exit code 0, got {:?}",
-        result.0
+        status.success(),
+        "expected clean exit code 0, got {status:?}"
     );
     assert!(
-        result.1.is_empty(),
+        out_bytes.is_empty(),
         "stdout must remain strictly empty (ADR-006)"
     );
 }

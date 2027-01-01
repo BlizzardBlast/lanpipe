@@ -28,14 +28,25 @@ All checks must pass with zero warnings before submitting a pull request:
 # Formatting
 cargo fmt --all -- --check
 
-# Strict linting
-cargo clippy --all-targets --all-features -- -D warnings
+# Strict linting (default & all-features)
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 
-# Unit & integration tests
-cargo test --all-targets
+# Unit, integration & doc tests
+cargo test --locked --all-targets
+cargo test --locked --all-targets --features dev-no-web
+cargo test --doc --locked
+
+# Frontend linting, typecheck, unit tests & production build
+cd web && npm ci && npm run check && npm run typecheck && npm run test && npm run build && cd ..
+
+# Installer scripts (if modified)
+sh -n install.sh && shellcheck -s sh install.sh
+# Plus PowerShell AST parse of install.ps1
+
+# Security audits (if dependencies changed)
+# cargo audit && cd web && npm audit --omit=dev --audit-level=high
 ```
-
-*(From Milestone M1 onward, also run `cd web && npm ci && npm run typecheck && npm run build`.)*
 
 ## Pull Requests
 

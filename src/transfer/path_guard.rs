@@ -201,14 +201,23 @@ fn is_windows_reserved_name(segment: &str) -> bool {
     )
 }
 
-/// Verifies an existing path component is neither a symlink nor escaping `canonical_drop_root`.
+/// Returns `true` if `meta` is a symbolic link or (on Windows) an NTFS directory junction.
+///
+/// Uses `FileType::is_symlink()`, which since Rust 1.62 detects both Windows symlinks
+/// (`IO_REPARSE_TAG_SYMLINK`) and NTFS directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`)
+/// without false-positiving on cloud placeholder reparse points (OneDrive, iCloud, Dropbox).
+pub(crate) fn is_symlink_or_junction(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Verifies an existing path component is neither a symlink/junction nor escaping `canonical_drop_root`.
 async fn verify_existing_entry_containment(
     canonical_drop_root: &Path,
     current: &Path,
     must_be_dir: bool,
     meta: &std::fs::Metadata,
 ) -> Result<(), AppError> {
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_junction(meta) {
         return Err(AppError::BadPath(
             "Upload path traverses or targets a symbolic link.".to_owned(),
         ));
@@ -221,7 +230,9 @@ async fn verify_existing_entry_containment(
     let canonical = tokio::fs::canonicalize(current)
         .await
         .map_err(|err| AppError::BadPath(format!("Failed to verify path containment: {err}")))?;
-    if !canonical.starts_with(canonical_drop_root) {
+    if !canonical.starts_with(canonical_drop_root)
+        || crate::transfer::registry::target_enters_staging_dir(canonical_drop_root, &canonical)
+    {
         return Err(AppError::BadPath(
             "Upload path escapes the drop directory.".to_owned(),
         ));
@@ -277,9 +288,10 @@ pub async fn ensure_safe_parent_dirs(
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => {
-                return Err(AppError::Internal(format!(
-                    "failed to create upload directory: {err}"
-                )));
+                return Err(crate::transfer::tus::map_io_write_error(
+                    "failed to create upload directory",
+                    err,
+                ));
             }
         }
 

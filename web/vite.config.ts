@@ -2,10 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import preact from "@preact/preset-vite";
-import { defineConfig, type Plugin } from "vite";
+import type { Plugin } from "vite";
+import { defineConfig } from "vitest/config";
 
 function precompressAssets(): Plugin {
   const compressible = new Set([".html", ".js", ".css", ".svg", ".json"]);
+  let resolvedOutDir = path.resolve(process.cwd(), "dist");
 
   function walk(dir: string): string[] {
     const results: string[] = [];
@@ -23,11 +25,13 @@ function precompressAssets(): Plugin {
   return {
     name: "lanpipe-precompress",
     apply: "build",
+    configResolved(config) {
+      resolvedOutDir = path.resolve(config.root, config.build.outDir);
+    },
     closeBundle() {
-      const distDir = path.resolve(process.cwd(), "dist");
-      if (!fs.existsSync(distDir)) return;
+      if (!fs.existsSync(resolvedOutDir)) return;
 
-      for (const file of walk(distDir)) {
+      for (const file of walk(resolvedOutDir)) {
         const ext = path.extname(file).toLowerCase();
         if (!compressible.has(ext)) continue;
 
@@ -37,12 +41,18 @@ function precompressAssets(): Plugin {
         });
         const gz = zlib.gzipSync(raw, { level: 9 });
 
-        fs.writeFileSync(`${file}.br`, br);
-        fs.writeFileSync(`${file}.gz`, gz);
+        if (br.length < raw.length) {
+          fs.writeFileSync(`${file}.br`, br);
+        }
+        if (gz.length < raw.length) {
+          fs.writeFileSync(`${file}.gz`, gz);
+        }
       }
     },
   };
 }
+
+const devPort = process.env.LANPIPE_DEV_PORT ?? "8080";
 
 export default defineConfig({
   plugins: [preact(), precompressAssets()],
@@ -55,12 +65,16 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": "http://127.0.0.1:8080",
-      "/ws": { target: "ws://127.0.0.1:8080", ws: true },
+      "/api": `http://127.0.0.1:${devPort}`,
+      "/join": `http://127.0.0.1:${devPort}`,
+      "/healthz": `http://127.0.0.1:${devPort}`,
+      "/ws": { target: `ws://127.0.0.1:${devPort}`, ws: true },
     },
   },
   test: {
     environment: "jsdom",
-    globals: true,
+    globals: false,
+    unstubGlobals: true,
+    restoreMocks: true,
   },
 });

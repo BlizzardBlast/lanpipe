@@ -1,16 +1,17 @@
+import { isAbortError } from "../utils/guards";
 import {
   buildStorageKey,
   loadPersistedUpload,
   removePersistedUpload,
   savePersistedUpload,
+  VALID_UPLOAD_URL,
 } from "./tusStorage";
 
 export { buildStorageKey };
 
 export const MIN_CHUNK_SIZE = 1 * 1024 * 1024;
 export const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
-export const MID_CHUNK_SIZE = 8 * 1024 * 1024;
-export const MAX_CHUNK_SIZE = 16 * 1024 * 1024;
+export const MAX_CHUNK_SIZE = 8 * 1024 * 1024;
 export const RETRY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
 export type TusUploadState =
@@ -48,8 +49,10 @@ interface ApiErrorPayload {
   };
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
 export function encodeBase64Utf8(input: string): string {
-  const bytes = new TextEncoder().encode(input);
+  const bytes = UTF8_ENCODER.encode(input);
   let binary = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -84,13 +87,43 @@ function isRetryableStatus(status: number, code: string): boolean {
   return status >= 500;
 }
 
+function parseStrictOffset(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function validateUploadLocation(raw: string): string | null {
+  try {
+    const origin =
+      typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin
+        : "http://localhost";
+    const resolved = new URL(raw, origin);
+    if (
+      resolved.origin !== origin ||
+      resolved.search !== "" ||
+      !VALID_UPLOAD_URL.test(resolved.pathname)
+    ) {
+      return null;
+    }
+    return resolved.pathname;
+  } catch {
+    return null;
+  }
+}
+
 class TerminalUploadError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code: string,
-    message: string,
-  ) {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
     super(message);
+    this.name = "TerminalUploadError";
+    this.status = status;
+    this.code = code;
   }
 }
 
@@ -118,17 +151,26 @@ interface InternalTask {
 }
 
 export class TusUploadQueue {
+  private readonly sessionId: string;
+  private readonly onUpdate: (snapshots: TusUploadSnapshot[]) => void;
+  private readonly concurrency: number;
+  private readonly onDeleteSettled?: () => void;
   private readonly tasks: InternalTask[] = [];
   private activeCount = 0;
   private disposed = false;
   private nextId = 1;
 
   constructor(
-    private readonly sessionId: string,
-    private readonly onUpdate: (snapshots: TusUploadSnapshot[]) => void,
-    private readonly concurrency = 2,
-    private readonly onDeleteSettled?: () => void,
-  ) {}
+    sessionId: string,
+    onUpdate: (snapshots: TusUploadSnapshot[]) => void,
+    concurrency = 2,
+    onDeleteSettled?: () => void,
+  ) {
+    this.sessionId = sessionId;
+    this.onUpdate = onUpdate;
+    this.concurrency = concurrency;
+    this.onDeleteSettled = onDeleteSettled;
+  }
 
   enqueue(items: TusUploadItem[]): void {
     if (this.disposed || items.length === 0) return;
@@ -136,15 +178,20 @@ export class TusUploadQueue {
     for (const item of items) {
       const relativePath = item.relativePath || item.file.name;
       const fingerprint = `${relativePath}:${item.file.size}:${item.file.lastModified}`;
-      const key = buildStorageKey(
+      const baseKey = buildStorageKey(
         this.sessionId,
         relativePath,
         item.file.size,
         item.file.lastModified,
       );
-      const saved = loadPersistedUpload(key, fingerprint);
-
+      // Avoid sharing an active or resumable failed upload URL when the same file is enqueued again.
+      const keyInUse = this.tasks.some(
+        (t) => t.storageKey === baseKey && t.state !== "completed" && t.state !== "cancelled",
+      );
       const id = `u_${this.nextId++}`;
+      const key = keyInUse ? `${baseKey}:${id}` : baseKey;
+      const saved = keyInUse ? null : loadPersistedUpload(key, fingerprint);
+
       this.tasks.push({
         id,
         file: item.file,
@@ -186,6 +233,7 @@ export class TusUploadQueue {
   }
 
   pause(id: string): void {
+    if (this.disposed) return;
     const task = this.tasks.find((t) => t.id === id);
     if (!task) return;
     if (
@@ -205,6 +253,7 @@ export class TusUploadQueue {
   }
 
   resume(id: string): void {
+    if (this.disposed) return;
     const task = this.tasks.find((t) => t.id === id);
     if (!task) return;
     if (task.state !== "paused" && task.state !== "failed") return;
@@ -216,6 +265,7 @@ export class TusUploadQueue {
   }
 
   cancel(id: string): void {
+    if (this.disposed) return;
     const task = this.tasks.find((t) => t.id === id);
     if (!task) return;
     if (task.state === "completed" || task.state === "cancelled") return;
@@ -229,33 +279,71 @@ export class TusUploadQueue {
     const urlToDelete = task.uploadUrl;
     task.uploadUrl = null;
     if (urlToDelete) {
-      void fetch(urlToDelete, {
-        method: "DELETE",
-        credentials: "same-origin",
-        headers: { "Tus-Resumable": "1.0.0" },
-      })
-        .catch(() => {
-          // Best-effort server cleanup
-        })
-        .finally(() => {
-          if (!this.disposed) {
-            this.onDeleteSettled?.();
-          }
-        });
+      this.deleteRemoteUpload(urlToDelete);
     }
 
     this.emit();
     this.pump();
   }
 
+  private deleteRemoteUpload(url: string): void {
+    void fetch(url, {
+      method: "DELETE",
+      credentials: "same-origin",
+      headers: { "Tus-Resumable": "1.0.0" },
+    })
+      .catch(() => {
+        // Best-effort server cleanup
+      })
+      .finally(() => {
+        if (!this.disposed) {
+          this.onDeleteSettled?.();
+        }
+      });
+  }
+
   clearFinished(): void {
     for (let i = this.tasks.length - 1; i >= 0; i -= 1) {
-      const state = this.tasks[i].state;
-      if (state === "completed" || state === "cancelled" || state === "failed") {
+      const task = this.tasks[i];
+      if (
+        task &&
+        (task.state === "completed" || task.state === "cancelled" || task.state === "failed")
+      ) {
+        if (task.state === "failed" && task.uploadUrl) {
+          removePersistedUpload(task.storageKey);
+          const urlToDelete = task.uploadUrl;
+          task.uploadUrl = null;
+          this.deleteRemoteUpload(urlToDelete);
+        }
         this.tasks.splice(i, 1);
       }
     }
     this.emit();
+  }
+
+  closeSession(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    let changed = false;
+    for (const task of this.tasks) {
+      if (
+        task.state === "queued" ||
+        task.state === "creating" ||
+        task.state === "uploading" ||
+        task.state === "waiting_retry" ||
+        task.state === "paused"
+      ) {
+        task.state = "failed";
+        task.error = "Session ended on host.";
+        task.bytesPerSec = 0;
+        changed = true;
+      }
+      task.abortController?.abort();
+      task.cancelWait?.();
+    }
+    if (changed) {
+      this.emit();
+    }
   }
 
   dispose(): void {
@@ -289,6 +377,10 @@ export class TusUploadQueue {
     return this.disposed || task.state === "paused" || task.state === "cancelled";
   }
 
+  private isTaskCancelled(task: InternalTask): boolean {
+    return task.state === "cancelled";
+  }
+
   private async runTask(task: InternalTask): Promise<void> {
     let offsetMismatchRetries = 0;
     let needsHeadSync = task.uploadUrl !== null;
@@ -298,7 +390,9 @@ export class TusUploadQueue {
         if (!task.uploadUrl) {
           const finalizedImmediately = await this.createUpload(task);
           needsHeadSync = false;
-          if (finalizedImmediately) {
+          // Handle zero-byte immediate finalization before checking `paused` so resuming
+          // later cannot re-upload a duplicate file after the server already completed it.
+          if (finalizedImmediately && !this.disposed && !this.isTaskCancelled(task)) {
             removePersistedUpload(task.storageKey);
             task.uploadedBytes = task.totalBytes;
             task.bytesPerSec = 0;
@@ -306,9 +400,15 @@ export class TusUploadQueue {
             this.emit();
             return;
           }
+          if (this.isTaskStopped(task)) {
+            return;
+          }
         } else if (needsHeadSync) {
           await this.syncOffsetWithHead(task);
           needsHeadSync = false;
+          if (this.isTaskStopped(task)) {
+            return;
+          }
         }
 
         if (task.uploadedBytes >= task.totalBytes) {
@@ -319,17 +419,32 @@ export class TusUploadQueue {
           return;
         }
 
-        await this.uploadChunks(task);
+        const progressed = await this.uploadChunks(task, () => {
+          offsetMismatchRetries = 0;
+        });
+        if (
+          progressed &&
+          task.uploadedBytes >= task.totalBytes &&
+          !this.disposed &&
+          !this.isTaskCancelled(task)
+        ) {
+          removePersistedUpload(task.storageKey);
+          task.bytesPerSec = 0;
+          task.state = "completed";
+          this.emit();
+          return;
+        }
+        if (this.isTaskStopped(task) || !progressed || task.uploadedBytes < task.totalBytes) {
+          return;
+        }
+
         removePersistedUpload(task.storageKey);
         task.bytesPerSec = 0;
         task.state = "completed";
         this.emit();
         return;
       } catch (err) {
-        if (
-          this.isTaskStopped(task) ||
-          (err instanceof DOMException && err.name === "AbortError")
-        ) {
+        if (this.isTaskStopped(task) || isAbortError(err)) {
           return;
         }
         if (err instanceof UploadNotFoundError) {
@@ -345,6 +460,7 @@ export class TusUploadQueue {
             needsHeadSync = true;
             continue;
           }
+          removePersistedUpload(task.storageKey);
           task.state = "failed";
           task.error = "Upload offset mismatch persisted after resync.";
           task.bytesPerSec = 0;
@@ -372,7 +488,8 @@ export class TusUploadQueue {
               : "Connection interrupted — retrying…";
         this.emit();
 
-        const delayMs = RETRY_BACKOFF_MS[Math.min(task.retryAttempt, RETRY_BACKOFF_MS.length - 1)];
+        const idx = Math.min(task.retryAttempt, RETRY_BACKOFF_MS.length - 1);
+        const delayMs = RETRY_BACKOFF_MS[idx] ?? 15_000;
         task.retryAttempt += 1;
         await this.waitForRetryOrWake(task, delayMs);
 
@@ -412,22 +529,39 @@ export class TusUploadQueue {
         throw new Error(message);
       }
 
-      const location = resp.headers.get("Location");
-      if (!location) {
+      const rawLocation = resp.headers.get("Location");
+      if (!rawLocation) {
         throw new TerminalUploadError(500, "INTERNAL_ERROR", "Server missing Location header.");
+      }
+      const location = validateUploadLocation(rawLocation);
+      if (!location) {
+        throw new TerminalUploadError(
+          500,
+          "INTERNAL_ERROR",
+          "Server returned invalid Location header.",
+        );
+      }
+
+      const finalizedImmediately = resp.headers.get("X-Lanpipe-Finalized") === "true";
+      if (this.isTaskCancelled(task)) {
+        if (!finalizedImmediately) {
+          this.deleteRemoteUpload(location);
+        }
+        return false;
       }
 
       task.uploadUrl = location;
       task.uploadedBytes = 0;
       task.retryAttempt = 0;
-      savePersistedUpload(task.storageKey, {
-        uploadUrl: location,
-        offset: 0,
-        fingerprint: task.fingerprint,
-      });
+      if (!this.isTaskStopped(task)) {
+        savePersistedUpload(task.storageKey, {
+          uploadUrl: location,
+          offset: 0,
+          fingerprint: task.fingerprint,
+        });
+      }
 
-      const finalized = resp.headers.get("X-Lanpipe-Finalized") === "true";
-      return finalized;
+      return finalizedImmediately;
     } finally {
       if (task.abortController === controller) {
         task.abortController = null;
@@ -460,13 +594,21 @@ export class TusUploadQueue {
         throw new Error(message);
       }
 
-      const offsetRaw = resp.headers.get("Upload-Offset");
-      const parsed = offsetRaw !== null ? Number(offsetRaw) : Number.NaN;
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        throw new TerminalUploadError(500, "INTERNAL_ERROR", "Invalid Upload-Offset from server.");
+      const parsed = parseStrictOffset(resp.headers.get("Upload-Offset"));
+      if (parsed === null || parsed > task.totalBytes) {
+        throw new UploadNotFoundError();
+      }
+      const rawLength = resp.headers.get("Upload-Length");
+      if (rawLength !== null) {
+        const declaredLength = parseStrictOffset(rawLength);
+        if (declaredLength !== task.totalBytes) {
+          throw new UploadNotFoundError();
+        }
       }
 
-      task.uploadedBytes = Math.min(parsed, task.totalBytes);
+      if (this.isTaskStopped(task)) return;
+
+      task.uploadedBytes = parsed;
       savePersistedUpload(task.storageKey, {
         uploadUrl: task.uploadUrl,
         offset: task.uploadedBytes,
@@ -480,7 +622,7 @@ export class TusUploadQueue {
     }
   }
 
-  private async uploadChunks(task: InternalTask): Promise<void> {
+  private async uploadChunks(task: InternalTask, onChunkProgress: () => void): Promise<boolean> {
     task.state = "uploading";
     task.error = null;
     this.emit();
@@ -494,7 +636,6 @@ export class TusUploadQueue {
       const start = task.uploadedBytes;
       const end = Math.min(start + task.chunkSize, task.totalBytes);
       const slice = task.file.slice(start, end);
-      const chunkBytes = end - start;
 
       const controller = new AbortController();
       task.abortController = controller;
@@ -528,21 +669,47 @@ export class TusUploadQueue {
         }
 
         const serverOffsetRaw = resp.headers.get("Upload-Offset");
-        const parsedOffset = serverOffsetRaw !== null ? Number(serverOffsetRaw) : end;
-        task.uploadedBytes = Number.isFinite(parsedOffset)
-          ? Math.min(parsedOffset, task.totalBytes)
-          : end;
+        if (serverOffsetRaw === null) {
+          throw new TerminalUploadError(
+            500,
+            "INTERNAL_ERROR",
+            "Server missing Upload-Offset header.",
+          );
+        }
+        const parsed = parseStrictOffset(serverOffsetRaw);
+        if (parsed === null || parsed <= start || parsed > end) {
+          throw new TerminalUploadError(
+            500,
+            "INTERNAL_ERROR",
+            "Server returned invalid or non-advancing Upload-Offset.",
+          );
+        }
+        const nextOffset = parsed;
+
+        // If the final chunk completed on the server while paused, finalize locally so
+        // resuming later cannot hit 404 and re-upload a duplicate file.
+        if (nextOffset >= task.totalBytes && !this.disposed && !this.isTaskCancelled(task)) {
+          task.uploadedBytes = nextOffset;
+          onChunkProgress();
+          return true;
+        }
+
+        if (this.isTaskStopped(task)) {
+          return false;
+        }
+
+        task.uploadedBytes = nextOffset;
+        onChunkProgress();
 
         const elapsedSec = Math.max(0.001, (performance.now() - startedAt) / 1000);
-        const speed = chunkBytes / elapsedSec;
+        const committedBytes = nextOffset - start;
+        const speed = committedBytes / elapsedSec;
         task.bytesPerSec = speed;
         task.retryAttempt = 0;
 
         // Adapt chunk size based on observed link throughput
-        if (speed >= 12 * 1024 * 1024) {
+        if (speed >= 8 * 1024 * 1024) {
           task.chunkSize = MAX_CHUNK_SIZE;
-        } else if (speed >= 4 * 1024 * 1024) {
-          task.chunkSize = MID_CHUNK_SIZE;
         } else if (speed >= 1.5 * 1024 * 1024) {
           task.chunkSize = DEFAULT_CHUNK_SIZE;
         } else {
@@ -561,6 +728,8 @@ export class TusUploadQueue {
         }
       }
     }
+
+    return task.uploadedBytes >= task.totalBytes;
   }
 
   private waitForRetryOrWake(task: InternalTask, delayMs: number): Promise<void> {

@@ -7,7 +7,10 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use tokio::sync::broadcast;
+
 use crate::cli::MAX_SCRATCHPAD_ITEM_BYTES;
+use crate::state::ServerEvent;
 
 pub const MAX_SCRATCHPAD_ITEMS: usize = 500;
 pub const MAX_SCRATCHPAD_TOTAL_BYTES: usize = 5 * 1024 * 1024;
@@ -24,8 +27,8 @@ pub struct ScratchItem {
 pub enum ScratchpadError {
     #[error("Scratchpad note cannot be empty.")]
     Empty,
-    #[error("Scratchpad note exceeds maximum size of {MAX_SCRATCHPAD_ITEM_BYTES} bytes.")]
-    PayloadTooLarge,
+    #[error("Scratchpad note exceeds maximum size of {0} bytes.")]
+    PayloadTooLarge(usize),
 }
 
 /// Strictly volatile, memory-bounded scratchpad store (`FR-5.1`, `FR-5.3`).
@@ -61,6 +64,9 @@ impl ScratchpadStore {
 
     #[must_use]
     pub fn with_limits(max_items: usize, max_total_bytes: usize, max_item_bytes: usize) -> Self {
+        let max_items = max_items.max(1);
+        let max_total_bytes = max_total_bytes.max(1);
+        let max_item_bytes = max_item_bytes.max(1).min(max_total_bytes);
         Self {
             inner: Arc::new(RwLock::new(ScratchpadInner {
                 items: VecDeque::new(),
@@ -74,12 +80,32 @@ impl ScratchpadStore {
     }
 
     pub fn add(&self, text: &str, author: &str) -> Result<ScratchItem, ScratchpadError> {
+        self.add_inner(text, author, None)
+    }
+
+    /// Adds an item and broadcasts `ServerEvent::ScratchpadAdded` while holding the write lock,
+    /// guaranteeing broadcast order matches store order across concurrent peers.
+    pub fn add_and_broadcast(
+        &self,
+        text: &str,
+        author: &str,
+        events: &broadcast::Sender<ServerEvent>,
+    ) -> Result<ScratchItem, ScratchpadError> {
+        self.add_inner(text, author, Some(events))
+    }
+
+    fn add_inner(
+        &self,
+        text: &str,
+        author: &str,
+        events: Option<&broadcast::Sender<ServerEvent>>,
+    ) -> Result<ScratchItem, ScratchpadError> {
         if text.trim().is_empty() {
             return Err(ScratchpadError::Empty);
         }
         let item_bytes = text.len();
         if item_bytes > self.max_item_bytes {
-            return Err(ScratchpadError::PayloadTooLarge);
+            return Err(ScratchpadError::PayloadTooLarge(self.max_item_bytes));
         }
 
         let ts = OffsetDateTime::now_utc()
@@ -108,18 +134,46 @@ impl ScratchpadStore {
         };
         guard.total_bytes = guard.total_bytes.saturating_add(item_bytes);
         guard.items.push_back(item.clone());
+        if let Some(tx) = events {
+            let _ = tx.send(ServerEvent::ScratchpadAdded { item: item.clone() });
+        }
         Ok(item)
     }
 
     pub fn delete(&self, id: &str) -> bool {
+        self.delete_inner(id, None)
+    }
+
+    /// Deletes an item and broadcasts `ServerEvent::ScratchpadDeleted` while holding the write lock.
+    pub fn delete_and_broadcast(&self, id: &str, events: &broadcast::Sender<ServerEvent>) -> bool {
+        self.delete_inner(id, Some(events))
+    }
+
+    fn delete_inner(&self, id: &str, events: Option<&broadcast::Sender<ServerEvent>>) -> bool {
         let mut guard = self.inner.write();
         if let Some(pos) = guard.items.iter().position(|item| item.id == id)
             && let Some(removed) = guard.items.remove(pos)
         {
             guard.total_bytes = guard.total_bytes.saturating_sub(removed.text.len());
+            if let Some(tx) = events {
+                let _ = tx.send(ServerEvent::ScratchpadDeleted { id: id.to_owned() });
+            }
             return true;
         }
         false
+    }
+
+    /// Atomically subscribes to `events` and snapshots items under the same read lock so
+    /// new WebSocket clients never see out-of-order or duplicate add/delete events.
+    #[must_use]
+    pub fn subscribe_with_snapshot(
+        &self,
+        events: &broadcast::Sender<ServerEvent>,
+    ) -> (Vec<ScratchItem>, broadcast::Receiver<ServerEvent>) {
+        let guard = self.inner.read();
+        let rx = events.subscribe();
+        let items = guard.items.iter().cloned().collect();
+        (items, rx)
     }
 
     #[must_use]
@@ -154,7 +208,7 @@ mod tests {
         let too_big = "a".repeat(MAX_SCRATCHPAD_ITEM_BYTES + 1);
         assert_eq!(
             store.add(&too_big, "Host"),
-            Err(ScratchpadError::PayloadTooLarge)
+            Err(ScratchpadError::PayloadTooLarge(MAX_SCRATCHPAD_ITEM_BYTES))
         );
         let exact = "b".repeat(MAX_SCRATCHPAD_ITEM_BYTES);
         assert!(store.add(&exact, "Host").is_ok());

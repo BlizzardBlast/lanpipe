@@ -2,6 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use parking_lot::RwLock;
 use rand::TryRngCore;
@@ -10,7 +12,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::transfer::path_guard::STAGING_DIR_NAME;
+use crate::transfer::path_guard::{STAGING_DIR_NAME, is_symlink_or_junction};
 
 pub const MAX_DIR_WALK_DEPTH: usize = 64;
 pub const MAX_RECEIVED_RESOURCES: usize = 1000;
@@ -32,9 +34,11 @@ pub struct ResourceEntry {
     pub kind: ResourceKind,
     pub canonical_path: PathBuf,
     pub size: Option<u64>,
+    pub total_bytes: Option<u64>,
     pub item_count: Option<u64>,
     pub mime: String,
     pub modified_at: Option<OffsetDateTime>,
+    pub force_zip64: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +78,18 @@ pub struct ResourceRegistry {
     received: RwLock<ReceivedResourceIndex>,
 }
 
+/// Returns `true` if `target` inside `canonical_root` passes through any `.lanpipe-staging` segment.
+pub(crate) fn target_enters_staging_dir(canonical_root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(canonical_root) else {
+        return true;
+    };
+    rel.components().any(|c| {
+        c.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(STAGING_DIR_NAME)
+    })
+}
+
 impl ResourceRegistry {
     /// Builds a registry from explicit CLI paths (zero paths -> empty registry; never exposes `$PWD`).
     pub fn from_paths(paths: &[PathBuf]) -> io::Result<Self> {
@@ -90,20 +106,36 @@ impl ResourceRegistry {
                 .unwrap_or_else(|| "shared".to_owned());
 
             let modified_at = metadata.modified().ok().map(OffsetDateTime::from);
-            let (kind, size, item_count, mime) = if metadata.is_dir() {
-                let count = count_safe_directory_files(&canonical_path);
+            let (kind, size, total_bytes, item_count, mime) = if metadata.is_dir() {
+                let (count, est_bytes) = count_safe_directory_stats(&canonical_path);
                 (
                     ResourceKind::Directory,
                     None,
+                    Some(est_bytes),
                     Some(count),
                     "application/zip".to_owned(),
                 )
-            } else {
+            } else if metadata.is_file() {
+                let file_len = metadata.len();
                 let mime = mime_guess::from_path(&canonical_path)
                     .first_or_octet_stream()
                     .essence_str()
                     .to_owned();
-                (ResourceKind::File, Some(metadata.len()), None, mime)
+                (
+                    ResourceKind::File,
+                    Some(file_len),
+                    Some(file_len),
+                    None,
+                    mime,
+                )
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "shared path '{}' must be a regular file or directory",
+                        raw_path.display()
+                    ),
+                ));
             };
 
             let id = generate_unique_resource_id(&by_id)?;
@@ -115,9 +147,11 @@ impl ResourceRegistry {
                 kind,
                 canonical_path,
                 size,
+                total_bytes,
                 item_count,
                 mime,
                 modified_at,
+                force_zip64: Arc::new(AtomicBool::new(false)),
             });
         }
 
@@ -138,6 +172,7 @@ impl ResourceRegistry {
 
     /// Registers a completed drop upload under a fresh opaque `d_` `ResourceId` so peers can
     /// download it via `/api/files/{id}` without exposing arbitrary filesystem paths (`SEC-2`).
+    /// Deduplicates any previous `d_` entry pointing to the same `canonical_path` (e.g. overwrite).
     pub fn register_received_file(
         &self,
         canonical_path: PathBuf,
@@ -157,6 +192,19 @@ impl ResourceRegistry {
         // Received uploads are untrusted bytes; force octet-stream instead of MIME guessing.
         let mime = "application/octet-stream".to_owned();
         let mut received = self.received.write();
+
+        // Remove any stale `d_` entries targeting the exact same canonical path (`ConflictPolicy::Overwrite`).
+        let stale_ids: Vec<String> = received
+            .entries
+            .iter()
+            .filter(|(_, e)| paths_equal_for_platform(&e.canonical_path, &canonical_path))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for stale in stale_ids {
+            received.entries.remove(&stale);
+            received.order.retain(|item| item != &stale);
+        }
+
         let id = generate_unique_id("d_", |candidate| {
             self.by_id.contains_key(candidate) || received.entries.contains_key(candidate)
         })?;
@@ -176,9 +224,11 @@ impl ResourceRegistry {
                 kind: ResourceKind::File,
                 canonical_path,
                 size: Some(size),
+                total_bytes: Some(size),
                 item_count: None,
                 mime,
                 modified_at: Some(OffsetDateTime::now_utc()),
+                force_zip64: Arc::new(AtomicBool::new(false)),
             },
         );
         Ok(id)
@@ -217,15 +267,24 @@ fn generate_unique_resource_id(existing: &HashMap<String, usize>) -> io::Result<
 
 fn generate_unique_id(prefix: &str, mut exists: impl FnMut(&str) -> bool) -> io::Result<String> {
     for _ in 0..8 {
-        let mut bytes = [0u8; 16];
-        OsRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(|e| io::Error::other(format!("OS CSPRNG failure: {e}")))?;
-
         let mut id = String::with_capacity(prefix.len() + 16);
         id.push_str(prefix);
-        for b in bytes {
-            id.push(BASE62_ALPHABET[usize::from(b) % BASE62_ALPHABET.len()] as char);
+        let mut needed = 16usize;
+        let mut buf = [0u8; 32];
+        while needed > 0 {
+            OsRng
+                .try_fill_bytes(&mut buf)
+                .map_err(|e| io::Error::other(format!("OS CSPRNG failure: {e}")))?;
+            // Rejection sampling (`b < 248 = 62 * 4`) avoids modulo bias.
+            for b in buf {
+                if b < 248 {
+                    id.push(BASE62_ALPHABET[usize::from(b) % BASE62_ALPHABET.len()] as char);
+                    needed -= 1;
+                    if needed == 0 {
+                        break;
+                    }
+                }
+            }
         }
         if !exists(&id) {
             return Ok(id);
@@ -236,10 +295,11 @@ fn generate_unique_id(prefix: &str, mut exists: impl FnMut(&str) -> bool) -> io:
     ))
 }
 
-/// Counts safe files inside a canonical directory iteratively, skipping directory symlinks
-/// and any file symlinks escaping `canonical_root` (`SEC-3` step 7).
-fn count_safe_directory_files(canonical_root: &Path) -> u64 {
+/// Counts safe files and total bytes inside a canonical directory iteratively, skipping
+/// directory symlinks, `.lanpipe-staging`, and any file symlinks escaping root or entering staging.
+fn count_safe_directory_stats(canonical_root: &Path) -> (u64, u64) {
     let mut count: u64 = 0;
+    let mut total_bytes: u64 = 0;
     let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.to_path_buf(), 0)];
 
     while let Some((dir, depth)) = stack.pop() {
@@ -247,11 +307,8 @@ fn count_safe_directory_files(canonical_root: &Path) -> u64 {
             continue;
         };
         for entry in read_dir.flatten() {
-            let name = entry.file_name();
-            if name
-                .to_string_lossy()
-                .eq_ignore_ascii_case(STAGING_DIR_NAME)
-            {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !crate::transfer::zip_stream::is_safe_zip_segment(&name) {
                 continue;
             }
             let path = entry.path();
@@ -259,24 +316,45 @@ fn count_safe_directory_files(canonical_root: &Path) -> u64 {
                 continue;
             };
             let file_type = sym_meta.file_type();
-            if file_type.is_symlink() {
+            if is_symlink_or_junction(&sym_meta) {
                 if let Ok(target) = fs::canonicalize(&path)
                     && target.starts_with(canonical_root)
-                    && fs::metadata(&target).is_ok_and(|m| m.is_file())
+                    && !target_enters_staging_dir(canonical_root, &target)
+                    && let Ok(meta) = fs::metadata(&target)
+                    && meta.is_file()
                 {
                     count = count.saturating_add(1);
+                    total_bytes = total_bytes.saturating_add(meta.len());
                 }
             } else if file_type.is_dir() {
                 if depth < MAX_DIR_WALK_DEPTH {
                     stack.push((path, depth + 1));
+                } else {
+                    tracing::warn!(
+                        path = %path.display(),
+                        depth = MAX_DIR_WALK_DEPTH,
+                        "skipping directory exceeding max walk depth"
+                    );
                 }
             } else if file_type.is_file() {
                 count = count.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(sym_meta.len());
             }
         }
     }
 
-    count
+    (count, total_bytes)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn paths_equal_for_platform(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn paths_equal_for_platform(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 #[cfg(test)]
@@ -334,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn registers_received_files_with_opaque_ids_and_enforces_cap() {
+    fn registers_received_files_with_opaque_ids_and_enforces_cap_and_overwrite_dedup() {
         let dir = tempfile::tempdir().unwrap();
         let reg = ResourceRegistry::from_paths(&[]).unwrap();
         let mut ids = Vec::new();
@@ -355,5 +433,13 @@ mod tests {
         assert!(reg.get(&ids[1]).is_none());
         assert_eq!(reg.get(&ids[2]).unwrap().name, "drop-2.txt");
         assert_eq!(reg.get(&ids[3]).unwrap().name, "drop-3.txt");
+
+        // Re-registering the same canonical path replaces the previous `d_` entry.
+        let same_path = dir.path().join("drop-2.txt");
+        let new_id = reg
+            .register_received_file_with_cap(same_path, "drop-2.txt".to_owned(), 42, 2)
+            .unwrap();
+        assert!(reg.get(&ids[2]).is_none());
+        assert_eq!(reg.get(&new_id).unwrap().size, Some(42));
     }
 }

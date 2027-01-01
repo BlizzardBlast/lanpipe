@@ -78,6 +78,17 @@ impl PipeRingBuffer {
 
     pub fn push(&mut self, text: String, ts_ms: i64) -> SharedPipeFrame {
         let text = truncate_to_max_bytes(text, self.max_bytes);
+        self.push_pretruncated(text, ts_ms)
+    }
+
+    /// Pushes a line already truncated by the caller, ensuring `TRUNCATED_SUFFIX` is
+    /// appended whenever `max_bytes` allows it (never relying on sentinel characters).
+    pub fn push_truncated(&mut self, text: String, ts_ms: i64) -> SharedPipeFrame {
+        let text = append_truncated_suffix(text, self.max_bytes);
+        self.push_pretruncated(text, ts_ms)
+    }
+
+    fn push_pretruncated(&mut self, text: String, ts_ms: i64) -> SharedPipeFrame {
         let frame_bytes = text.len();
 
         while !self.frames.is_empty()
@@ -166,18 +177,25 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
 }
 
 #[must_use]
-fn truncate_to_max_bytes(mut text: String, max_bytes: usize) -> String {
+fn truncate_to_max_bytes(text: String, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
     }
+    append_truncated_suffix(text, max_bytes)
+}
+
+#[must_use]
+fn append_truncated_suffix(mut text: String, max_bytes: usize) -> String {
     if max_bytes > TRUNCATED_SUFFIX.len() {
         let cut = floor_char_boundary(&text, max_bytes - TRUNCATED_SUFFIX.len());
         text.truncate(cut);
         text.push_str(TRUNCATED_SUFFIX);
+        text.shrink_to_fit();
         text
     } else {
         let cut = floor_char_boundary(&text, max_bytes);
         text.truncate(cut);
+        text.shrink_to_fit();
         text
     }
 }

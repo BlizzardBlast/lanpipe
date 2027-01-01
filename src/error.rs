@@ -154,9 +154,15 @@ impl IntoResponse for AppError {
         });
 
         let mut response = (status, body).into_response();
-        response.headers_mut().insert(
+        let headers = response.headers_mut();
+        headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
         );
         response
     }
@@ -195,35 +201,39 @@ pub(crate) fn panic_payload_detail(err: &(dyn Any + Send)) -> String {
     }
 }
 
-pub fn unauthorized_html_response(message: &str) -> Response {
-    let body_html = format!("<p>{}</p>", escape_html(message));
-    let html = render_branded_html_page("lanpipe — Unauthorized", "Unauthorized", &body_html);
-    let mut response = (StatusCode::UNAUTHORIZED, html).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-pub fn too_many_requests_html_response(message: &str) -> Response {
-    let body_html = format!("<p>{}</p>", escape_html(message));
-    let html = render_branded_html_page(
-        "lanpipe — Too Many Attempts",
-        "Too many attempts",
-        &body_html,
-    );
-    let mut response = (StatusCode::TOO_MANY_REQUESTS, html).into_response();
+fn html_response(status: StatusCode, html: String) -> Response {
+    let mut response = (status, html).into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+pub fn unauthorized_html_response(message: &str) -> Response {
+    let body_html = format!("<p>{}</p>", escape_html(message));
+    let html = render_branded_html_page("lanpipe — Unauthorized", "Unauthorized", &body_html);
+    html_response(StatusCode::UNAUTHORIZED, html)
+}
+
+pub fn too_many_requests_html_response(message: &str, retry_after_secs: u64) -> Response {
+    let body_html = format!("<p>{}</p>", escape_html(message));
+    let html = render_branded_html_page(
+        "lanpipe — Too Many Attempts",
+        "Too many attempts",
+        &body_html,
+    );
+    let mut response = html_response(StatusCode::TOO_MANY_REQUESTS, html);
+    let retry_str = retry_after_secs.max(1).to_string();
+    if let Ok(val) = HeaderValue::from_str(&retry_str) {
+        response.headers_mut().insert(header::RETRY_AFTER, val);
+    }
     response
 }
 

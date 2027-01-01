@@ -40,8 +40,9 @@ pub struct UploadSession {
     pub target_rel_path: SanitizedRelPath,
     pub total_length: u64,
     pub committed_offset: AtomicU64,
-    pub write_lock: Mutex<()>,
+    pub write_lock: Arc<Mutex<()>>,
     pub staging_path: PathBuf,
+    pub raw_metadata: Option<String>,
     last_activity_ms: AtomicU64,
 }
 
@@ -51,21 +52,25 @@ impl UploadSession {
         target_rel_path: SanitizedRelPath,
         total_length: u64,
         staging_path: PathBuf,
+        raw_metadata: Option<String>,
+        started_at: Instant,
     ) -> Self {
+        let now_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         Self {
             id,
             target_rel_path,
             total_length,
             committed_offset: AtomicU64::new(0),
-            write_lock: Mutex::new(()),
+            write_lock: Arc::new(Mutex::new(())),
             staging_path,
-            last_activity_ms: AtomicU64::new(0),
+            raw_metadata,
+            last_activity_ms: AtomicU64::new(now_ms),
         }
     }
 
     fn touch(&self, started_at: Instant) {
         let elapsed = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_activity_ms.store(elapsed, Ordering::Release);
+        self.last_activity_ms.fetch_max(elapsed, Ordering::AcqRel);
     }
 
     fn idle_duration(&self, started_at: Instant) -> Duration {
@@ -256,6 +261,10 @@ impl UploadManager {
 
     pub(crate) fn get_session(&self, id: &str) -> Option<Arc<UploadSession>> {
         self.sessions.get(id).map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub(crate) fn started_at(&self) -> Instant {
+        self.started_at
     }
 
     pub(crate) fn touch_session(&self, session: &UploadSession) {

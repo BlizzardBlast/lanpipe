@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { formatBytes, utf8ByteLength } from "../utils/format";
 
 interface RecvViewProps {
@@ -17,11 +17,15 @@ function parseXhrError(xhr: XMLHttpRequest): { code: string; message: string } {
   let code = `HTTP_${xhr.status}`;
   let message = `Failed to send (${xhr.status || "network error"})`;
   try {
-    const parsed = JSON.parse(xhr.responseText) as {
-      error?: { code?: string; message?: string };
-    };
-    if (parsed.error?.code) code = parsed.error.code;
-    if (parsed.error?.message) message = parsed.error.message;
+    const parsed: unknown = JSON.parse(xhr.responseText);
+    if (typeof parsed === "object" && parsed !== null) {
+      const errObj = (parsed as { error?: unknown }).error;
+      if (typeof errObj === "object" && errObj !== null) {
+        const rec = errObj as Record<string, unknown>;
+        if (typeof rec.code === "string") code = rec.code;
+        if (typeof rec.message === "string") message = rec.message;
+      }
+    }
   } catch {
     // Non-JSON response
   }
@@ -48,38 +52,47 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
 
   const isBusy = status.kind === "sending";
   const isFinished = status.kind === "delivered" || status.kind === "claimed";
+  const textBytes = useMemo(() => utf8ByteLength(textPayload), [textPayload]);
   const canSend =
     !sessionClosed &&
     !isBusy &&
     !isFinished &&
     (mode === "file" ? selectedFile !== null : textPayload.length > 0);
 
+  useEffect(() => {
+    if (sessionClosed || isBusy) {
+      setDragOver(false);
+    }
+  }, [sessionClosed, isBusy]);
+
   function handleSend() {
     if (!canSend) return;
 
-    const payload: File | string | null = mode === "file" ? selectedFile : textPayload;
-    if (payload === null) return;
-
-    const total = mode === "file" ? (payload as File).size : utf8ByteLength(payload as string);
-    setStatus({ kind: "sending", loaded: 0, total });
-
+    let payload: File | string;
+    let total: number;
     const xhr = new XMLHttpRequest();
     xhrRef.current = xhr;
     xhr.open("POST", "/api/receive", true);
     xhr.withCredentials = true;
 
     if (mode === "file") {
-      const file = payload as File;
+      if (!selectedFile) return;
+      payload = selectedFile;
+      total = selectedFile.size;
       xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      xhr.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+      xhr.setRequestHeader("X-Filename", encodeURIComponent(selectedFile.name));
     } else {
+      payload = textPayload;
+      total = textBytes;
       xhr.setRequestHeader("Content-Type", "text/plain; charset=utf-8");
     }
+
+    setStatus({ kind: "sending", loaded: 0, total });
 
     xhr.upload.onprogress = (ev) => {
       if (xhrRef.current !== xhr) return;
       const loaded = ev.loaded;
-      const progressTotal = ev.lengthComputable ? ev.total : total;
+      const progressTotal = ev.lengthComputable && ev.total > 0 ? ev.total : total;
       setStatus({ kind: "sending", loaded, total: progressTotal });
     };
 
@@ -90,9 +103,13 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
       if (xhr.status >= 200 && xhr.status < 300) {
         let bytesWritten = total;
         try {
-          const parsed = JSON.parse(xhr.responseText) as { bytes_written?: number };
-          if (typeof parsed.bytes_written === "number") {
-            bytesWritten = parsed.bytes_written;
+          const parsed: unknown = JSON.parse(xhr.responseText);
+          if (
+            typeof parsed === "object" &&
+            parsed !== null &&
+            typeof (parsed as Record<string, unknown>).bytes_written === "number"
+          ) {
+            bytesWritten = (parsed as { bytes_written: number }).bytes_written;
           }
         } catch {
           // Fallback to total
@@ -189,7 +206,7 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
               type="button"
               role="tab"
               aria-selected={mode === "file"}
-              aria-controls="recv-panel-file"
+              aria-controls={mode === "file" ? "recv-panel-file" : undefined}
               tabIndex={mode === "file" ? 0 : -1}
               class={`btn ${mode === "file" ? "btn-primary" : "btn-secondary"}`}
               disabled={isBusy}
@@ -204,7 +221,7 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
               type="button"
               role="tab"
               aria-selected={mode === "text"}
-              aria-controls="recv-panel-text"
+              aria-controls={mode === "text" ? "recv-panel-text" : undefined}
               tabIndex={mode === "text" ? 0 : -1}
               class={`btn ${mode === "text" ? "btn-primary" : "btn-secondary"}`}
               disabled={isBusy}
@@ -217,8 +234,8 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
 
           <div id={`recv-panel-${mode}`} role="tabpanel" aria-labelledby={`recv-tab-${mode}`}>
             {mode === "file" ? (
-              <section
-                aria-label="Single file drop zone"
+              // biome-ignore lint/a11y/noStaticElementInteractions: dropzone wraps accessible file picker button
+              <div
                 class={`dropzone ${dragOver ? "drag-over" : ""}`}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -233,6 +250,18 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
                   e.preventDefault();
                   setDragOver(false);
                   if (isBusy || sessionClosed) return;
+                  const firstItem = e.dataTransfer?.items?.[0] as
+                    | (DataTransferItem & {
+                        webkitGetAsEntry?: () => { isDirectory?: boolean } | null;
+                      })
+                    | undefined;
+                  if (firstItem?.webkitGetAsEntry?.()?.isDirectory) {
+                    setStatus({
+                      kind: "error",
+                      message: "Folders cannot be streamed to stdout; drop a single file instead.",
+                    });
+                    return;
+                  }
                   const file = e.dataTransfer?.files?.[0] ?? null;
                   if (file) {
                     setSelectedFile(file);
@@ -243,13 +272,17 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
                 <input
                   ref={fileInputRef}
                   type="file"
+                  tabIndex={-1}
+                  aria-hidden="true"
                   class="sr-only"
-                  aria-label="Choose file to send"
                   disabled={isBusy || sessionClosed}
                   onChange={(e) => {
                     const file = e.currentTarget.files?.[0] ?? null;
-                    setSelectedFile(file);
-                    if (status.kind === "error") setStatus({ kind: "ready" });
+                    e.currentTarget.value = "";
+                    if (file) {
+                      setSelectedFile(file);
+                      if (status.kind === "error") setStatus({ kind: "ready" });
+                    }
                   }}
                 />
                 {selectedFile ? (
@@ -268,26 +301,32 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
                 >
                   {selectedFile ? "Change File" : "Select File"}
                 </button>
-              </section>
+              </div>
             ) : (
               <div class="composer recv-composer">
                 <textarea
                   aria-label="Text payload to send to host stdout"
-                  placeholder="Paste text or JSON to pipe into host stdout…"
+                  placeholder="Paste text or JSON to pipe into host stdout… (Ctrl/Cmd + Enter to send)"
                   value={textPayload}
                   disabled={isBusy || sessionClosed}
                   onInput={(e) => {
                     setTextPayload(e.currentTarget.value);
                     if (status.kind === "error") setStatus({ kind: "ready" });
                   }}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      handleSend();
+                    }
+                  }}
                 />
-                <div class="byte-counter">{utf8ByteLength(textPayload).toLocaleString()} bytes</div>
+                <div class="byte-counter">{textBytes.toLocaleString()} bytes</div>
               </div>
             )}
           </div>
 
           {status.kind === "sending" && (
-            <div class="recv-progress" aria-live="polite">
+            <div class="recv-progress">
               <div
                 class="progress-track"
                 role="progressbar"
@@ -296,7 +335,7 @@ export function RecvView({ sessionClosed }: RecvViewProps) {
                 aria-valuemax={100}
                 aria-valuenow={pct}
               >
-                <div class="progress-fill" style={`width: ${pct}%`} />
+                <div class="progress-fill" style={{ width: `${pct}%` }} />
               </div>
               <div class="file-sub">
                 Sending {pct}% ({formatBytes(status.loaded)} / {formatBytes(status.total)})

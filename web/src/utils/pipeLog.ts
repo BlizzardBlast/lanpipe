@@ -25,7 +25,6 @@ export interface PipeLogState {
   lineCount: number;
   lastSeq: number;
   eof: boolean;
-  totalFrames: number | null;
   nextLagId: number;
 }
 
@@ -41,7 +40,6 @@ export function createInitialPipeLogState(): PipeLogState {
     lineCount: 0,
     lastSeq: 0,
     eof: false,
-    totalFrames: null,
     nextLagId: 1,
   };
 }
@@ -68,14 +66,14 @@ function trimToMaxLines(
   let dropIdx = 0;
 
   while (dropIdx < entries.length && remainingLines > safeMax) {
-    if (entries[dropIdx].kind === "line") {
+    if (entries[dropIdx]?.kind === "line") {
       remainingLines -= 1;
     }
     dropIdx += 1;
   }
 
   // Avoid keeping orphaned lag banners ahead of the earliest surviving line.
-  while (dropIdx < entries.length && entries[dropIdx].kind === "lag" && remainingLines > 0) {
+  while (dropIdx < entries.length && entries[dropIdx]?.kind === "lag" && remainingLines > 0) {
     dropIdx += 1;
   }
 
@@ -106,7 +104,8 @@ export function applyPipeBacklog(
 ): PipeLogState {
   const rawEntries: PipeLogEntry[] = payload.frames.map(buildLineEntry);
   const { entries, lineCount } = trimToMaxLines(rawEntries, rawEntries.length, maxLines);
-  const maxFrameSeq = payload.frames.length > 0 ? payload.frames[payload.frames.length - 1].seq : 0;
+  const lastFrame = payload.frames[payload.frames.length - 1];
+  const maxFrameSeq = lastFrame ? lastFrame.seq : 0;
   const lastSeq = Math.max(payload.last_seq, maxFrameSeq);
 
   return {
@@ -114,7 +113,6 @@ export function applyPipeBacklog(
     lineCount,
     lastSeq,
     eof: payload.eof,
-    totalFrames: payload.eof ? lastSeq : null,
     nextLagId: 1,
   };
 }
@@ -156,6 +154,7 @@ export function applyPipeLagged(
   skippedFrames: number,
   maxLines = DEFAULT_PIPE_BUFFER_LINES,
 ): PipeLogState {
+  if (skippedFrames <= 0) return prev;
   const lagEntry: PipeLogLagEntry = {
     kind: "lag",
     id: `lag-${prev.nextLagId}`,
@@ -175,11 +174,10 @@ export function applyPipeLagged(
   };
 }
 
-export function applyPipeEof(prev: PipeLogState, totalFrames: number): PipeLogState {
+export function applyPipeEof(prev: PipeLogState): PipeLogState {
   return {
     ...prev,
     eof: true,
-    totalFrames,
   };
 }
 
@@ -229,5 +227,5 @@ export function formatPlainLogExport(entries: PipeLogEntry[]): string {
       lines.push(entry.plain);
     }
   }
-  return lines.join("\n");
+  return lines.length === 0 ? "" : `${lines.join("\n")}\n`;
 }

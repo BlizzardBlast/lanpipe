@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Zero-install, session-scoped LAN workspace for files, CLI pipes, scratchpad, and localhost previews"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [features]
 default = []
@@ -28,25 +28,23 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
-axum-reverse-proxy = { version = "2.4", features = ["tls"] }
+axum-reverse-proxy = { version = "3", default-features = false }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["catch-panic", "trace", "set-header"] }
-futures-util = "0.3"
+tower-http = { version = "0.6", features = ["catch-panic", "set-header"] }
+futures-util = { version = "0.3", features = ["io"] }
 bytes = "1"
 http = "1"
-http-body-util = "0.1"
 
 # CLI, terminal, QR & TUI
 clap = { version = "4.6", features = ["derive", "env"] }
-humantime = "2"
 bytesize = "2"
 qr2term = "0.3"
-crossterm = "0.28"
-ratatui = "0.29"
+crossterm = { version = "0.28", features = ["use-dev-tty"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28"] }
 
 # Networking & Discovery
 if-addrs = "0.16"
-mdns-sd = "0.22"
+mdns-sd = "0.23"
 
 # Security, Auth & TLS
 rand = "0.9"
@@ -54,7 +52,8 @@ base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"
 subtle = "2.6"
-rcgen = "0.14"
+zeroize = "1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 # Transfers, Embedded Assets & Serialization
@@ -64,7 +63,7 @@ mime_guess = "2"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-time = { version = "0.3", features = ["formatting", "serde-rfc3339"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 uuid = { version = "1", features = ["v7"] }
 dashmap = "6"
 parking_lot = "0.12"
@@ -78,16 +77,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "rustls-tls", "stream"] }
-tokio-tungstenite = "0.26"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tempfile = "3"
-async-zip-test = { package = "zip", version = "2" } # Independent std ZIP verifier for streaming ZIP tests
+async-zip-test = { package = "zip", version = ">=9.0.5, <9.8", default-features = false, features = ["deflate"] } # Independent std ZIP verifier for streaming ZIP tests
 
 [profile.release]
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"
 ```
 
 *Implementation Notes on 2026 Crate APIs:*

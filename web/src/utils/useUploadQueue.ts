@@ -1,17 +1,25 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { SessionManifest } from "../api/client";
-import { TusUploadQueue, type TusUploadSnapshot } from "../api/tus";
+import { type TusUploadItem, TusUploadQueue, type TusUploadSnapshot } from "../api/tus";
 import type { ConnectionState } from "../api/ws";
 
 export function useUploadQueue(
   session: SessionManifest | null,
   connState: ConnectionState,
-  onUploadFinished: () => void,
+  onQuotaReleased: () => void,
 ) {
   const [uploads, setUploads] = useState<TusUploadSnapshot[]>([]);
   const queueRef = useRef<TusUploadQueue | null>(null);
-  const onUploadFinishedRef = useRef(onUploadFinished);
-  onUploadFinishedRef.current = onUploadFinished;
+  const onQuotaReleasedRef = useRef(onQuotaReleased);
+  const connStateRef = useRef(connState);
+
+  useEffect(() => {
+    onQuotaReleasedRef.current = onQuotaReleased;
+  }, [onQuotaReleased]);
+
+  useEffect(() => {
+    connStateRef.current = connState;
+  }, [connState]);
 
   useEffect(() => {
     if (!session?.capabilities.drop || session.read_only) {
@@ -25,9 +33,12 @@ export function useUploadQueue(
       session.session_id,
       (snapshots) => setUploads(snapshots),
       2,
-      () => onUploadFinishedRef.current(),
+      () => onQuotaReleasedRef.current(),
     );
     queueRef.current = queue;
+    if (connStateRef.current === "closed") {
+      queue.closeSession();
+    }
     return () => {
       queue.dispose();
       if (queueRef.current === queue) {
@@ -39,9 +50,25 @@ export function useUploadQueue(
 
   useEffect(() => {
     if (connState === "closed") {
-      queueRef.current?.dispose();
+      queueRef.current?.closeSession();
     }
   }, [connState]);
 
-  return { uploads, queueRef };
+  const enqueue = useCallback((items: TusUploadItem[]) => {
+    queueRef.current?.enqueue(items);
+  }, []);
+  const pause = useCallback((id: string) => {
+    queueRef.current?.pause(id);
+  }, []);
+  const resume = useCallback((id: string) => {
+    queueRef.current?.resume(id);
+  }, []);
+  const cancel = useCallback((id: string) => {
+    queueRef.current?.cancel(id);
+  }, []);
+  const clearFinished = useCallback(() => {
+    queueRef.current?.clearFinished();
+  }, []);
+
+  return { uploads, enqueue, pause, resume, cancel, clearFinished };
 }

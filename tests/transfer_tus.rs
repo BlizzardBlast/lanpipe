@@ -432,9 +432,23 @@ async fn tus_mid_patch_tcp_disconnect_resumes_via_head_to_exact_sha256() {
     }
     drop(tcp);
 
+    // Wait for the aborted PATCH handler to release its transfer permit before HEAD so
+    // loopback packet splitting cannot race a trailing flush against the resume offset check.
+    let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < permit_deadline {
+        if server.state.transfer_permits.available_permits()
+            == lanpipe::state::MAX_CONCURRENT_TRANSFERS
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     // Wait until HEAD responds (once server detects aborted TCP stream and releases write_lock)
+    // using a separate deadline from the .part wait above.
+    let head_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut resumed_offset: u64 = 0;
-    while tokio::time::Instant::now() < deadline {
+    while tokio::time::Instant::now() < head_deadline {
         let head = client
             .head(format!("{}{location}", server.base_url()))
             .header(COOKIE, &cookie)
@@ -889,8 +903,14 @@ async fn tus_nested_folder_upload_path_traversal_and_symlink_escape() {
         assert_eq!(err_json["error"]["code"], "BAD_PATH");
     }
 
-    // 3. Symlink escape inside drop_dir (if OS permits creating symlinks)
-    if create_dir_symlink(&outside, &drop_dir.join("sym_dir")) {
+    // 3. Symlink escape inside drop_dir (required on Unix; best-effort on Windows)
+    let dir_symlink_created = create_dir_symlink(&outside, &drop_dir.join("sym_dir"));
+    #[cfg(unix)]
+    assert!(
+        dir_symlink_created,
+        "creating directory symlink must succeed on Unix"
+    );
+    if dir_symlink_created {
         let resp = tus_create_upload(
             &client,
             &server,
@@ -903,7 +923,13 @@ async fn tus_nested_folder_upload_path_traversal_and_symlink_escape() {
         let err_json: Value = resp.json().await.unwrap();
         assert_eq!(err_json["error"]["code"], "BAD_PATH");
     }
-    if create_file_symlink(&outside_secret, &drop_dir.join("sym_file.txt")) {
+    let file_symlink_created = create_file_symlink(&outside_secret, &drop_dir.join("sym_file.txt"));
+    #[cfg(unix)]
+    assert!(
+        file_symlink_created,
+        "creating file symlink must succeed on Unix"
+    );
+    if file_symlink_created {
         let resp = tus_create_upload(
             &client,
             &server,
@@ -1199,6 +1225,7 @@ async fn recv_cli_binary_subprocess_writes_exact_bytes_to_stdout_only() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("spawn lanpipe recv subprocess");
 
@@ -1389,8 +1416,16 @@ async fn tus_stalled_patch_body_times_out_with_408_and_releases_permits() {
     );
     drop(tcp);
 
-    // Wait briefly for handler cleanup to drop permit & write lock.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Poll until handler cleanup drops permit & write lock.
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < release_deadline {
+        if server.state.transfer_permits.available_permits()
+            == lanpipe::state::MAX_CONCURRENT_TRANSFERS
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         server.state.transfer_permits.available_permits(),
         lanpipe::state::MAX_CONCURRENT_TRANSFERS
@@ -1429,6 +1464,299 @@ async fn tus_stalled_patch_body_times_out_with_408_and_releases_permits() {
             .unwrap(),
         payload
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tus_rejects_oversized_patch_duplicate_metadata_and_missing_upload_id() {
+    let drop_dir = tempfile::tempdir().expect("temp drop dir");
+    let server = TestServer::start(&["--drop", drop_dir.path().to_str().unwrap()]).await;
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "lanpipe-tus-edge/1.0").await;
+
+    // Duplicate Upload-Metadata keys -> 400 BAD_REQUEST
+    let dup_meta = format!(
+        "filename {},filename {}",
+        B64.encode("a.txt"),
+        B64.encode("b.txt")
+    );
+    let dup_resp = tus_create_upload(&client, &server, &cookie, 4, &dup_meta).await;
+    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST);
+    let dup_json: Value = dup_resp.json().await.unwrap();
+    assert_eq!(dup_json["error"]["code"], "BAD_REQUEST");
+
+    // Duplicate Upload-Length header across multiple lines -> 400 BAD_REQUEST
+    let mut dup_len_hdrs = reqwest::header::HeaderMap::new();
+    dup_len_hdrs.insert(COOKIE, cookie.parse().unwrap());
+    dup_len_hdrs.insert("Tus-Resumable", "1.0.0".parse().unwrap());
+    dup_len_hdrs.append("Upload-Length", "4".parse().unwrap());
+    dup_len_hdrs.append("Upload-Length", "8".parse().unwrap());
+    dup_len_hdrs.insert(
+        "Upload-Metadata",
+        meta_filename_and_rel("dup-len.bin", None).parse().unwrap(),
+    );
+    let dup_len_resp = client
+        .post(format!("{}/api/uploads", server.base_url()))
+        .headers(dup_len_hdrs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_len_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Duplicate Upload-Metadata keys split across multiple header lines -> 400 BAD_REQUEST
+    let mut split_meta_hdrs = reqwest::header::HeaderMap::new();
+    split_meta_hdrs.insert(COOKIE, cookie.parse().unwrap());
+    split_meta_hdrs.insert("Tus-Resumable", "1.0.0".parse().unwrap());
+    split_meta_hdrs.insert("Upload-Length", "4".parse().unwrap());
+    split_meta_hdrs.append(
+        "Upload-Metadata",
+        format!("filename {}", B64.encode("a.txt")).parse().unwrap(),
+    );
+    split_meta_hdrs.append(
+        "Upload-Metadata",
+        format!("filename {}", B64.encode("b.txt")).parse().unwrap(),
+    );
+    let split_meta_resp = client
+        .post(format!("{}/api/uploads", server.base_url()))
+        .headers(split_meta_hdrs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(split_meta_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Nonexistent upload ID -> 404 NOT_FOUND on HEAD, PATCH, and DELETE
+    let missing_url = format!("{}/api/uploads/u_does_not_exist", server.base_url());
+    let head_missing = client
+        .head(&missing_url)
+        .header(COOKIE, &cookie)
+        .header("Tus-Resumable", "1.0.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_missing.status(), StatusCode::NOT_FOUND);
+    let patch_missing = client
+        .patch(&missing_url)
+        .header(COOKIE, &cookie)
+        .header("Tus-Resumable", "1.0.0")
+        .header(CONTENT_TYPE, "application/offset+octet-stream")
+        .header("Upload-Offset", "0")
+        .body(b"abc".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_missing.status(), StatusCode::NOT_FOUND);
+    let del_missing = client
+        .delete(&missing_url)
+        .header(COOKIE, &cookie)
+        .header("Tus-Resumable", "1.0.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+
+    // PATCH exceeding declared Upload-Length -> 413 PAYLOAD_TOO_LARGE
+    let create = tus_create_upload(
+        &client,
+        &server,
+        &cookie,
+        4,
+        &meta_filename_and_rel("small.bin", None),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let loc = create
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let too_big = client
+        .patch(format!("{}{loc}", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Tus-Resumable", "1.0.0")
+        .header(CONTENT_TYPE, "application/offset+octet-stream")
+        .header("Upload-Offset", "0")
+        .body(vec![0xAB_u8; 8])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let big_json: Value = too_big.json().await.unwrap();
+    assert_eq!(big_json["error"]["code"], "PAYLOAD_TOO_LARGE");
+
+    // Dropped .html file must be served as application/octet-stream attachment, never text/html.
+    let html_body = b"<script>alert(1)</script>".to_vec();
+    let html_create = tus_create_upload(
+        &client,
+        &server,
+        &cookie,
+        html_body.len() as u64,
+        &meta_filename_and_rel("xss.html", None),
+    )
+    .await;
+    assert_eq!(html_create.status(), StatusCode::CREATED);
+    let html_loc = html_create
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let html_patch = client
+        .patch(format!("{}{html_loc}", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Tus-Resumable", "1.0.0")
+        .header(CONTENT_TYPE, "application/offset+octet-stream")
+        .header("Upload-Offset", "0")
+        .body(html_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_patch.status(), StatusCode::NO_CONTENT);
+
+    let files_json: Value = client
+        .get(format!("{}/api/files", server.base_url()))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dropped_id = files_json["received"][0]["id"].as_str().unwrap();
+    let dl = client
+        .get(format!("{}/api/files/{dropped_id}", server.base_url()))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    let cd = dl
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cd.starts_with("attachment;"), "unexpected CD header: {cd}");
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), html_body.as_slice());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tus_rejects_chunked_overflow_concurrent_patch_and_bidi_filename() {
+    let drop_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::start(&["--drop", drop_dir.path().to_str().unwrap()]).await;
+    let client = raw_client();
+    let cookie = join_cookie(&client, &server, "curl/8.0").await;
+
+    // 1. BiDi override in Upload-Metadata filename is rejected with 400 BAD_PATH.
+    let bidi = tus_create_upload(
+        &client,
+        &server,
+        &cookie,
+        10,
+        &meta_filename_and_rel("photo\u{202E}gnp.exe", None),
+    )
+    .await;
+    assert_eq!(bidi.status(), StatusCode::BAD_REQUEST);
+    let bidi_body: Value = bidi.json().await.unwrap();
+    assert_eq!(bidi_body["error"]["code"], "BAD_PATH");
+
+    // 2. Chunked PATCH without Content-Length exceeding Upload-Length returns 413.
+    let created = tus_create_upload(
+        &client,
+        &server,
+        &cookie,
+        16,
+        &meta_filename_and_rel("small.bin", None),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let location = created
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+    let overflow_chunk = b"01234567890123456789"; // 20 bytes > 16
+    let chunked_req = format!(
+        "PATCH {location} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Cookie: {cookie}\r\n\
+         Tus-Resumable: 1.0.0\r\n\
+         Content-Type: application/offset+octet-stream\r\n\
+         Upload-Offset: 0\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         {:x}\r\n{}\r\n0\r\n\r\n",
+        server.addr,
+        overflow_chunk.len(),
+        std::str::from_utf8(overflow_chunk).unwrap()
+    );
+    tcp.write_all(chunked_req.as_bytes()).await.unwrap();
+    tcp.flush().await.unwrap();
+    let mut resp_buf = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_to_end(&mut tcp, &mut resp_buf),
+    )
+    .await;
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    let status_line = resp_str.lines().next().unwrap_or("");
+    assert!(
+        status_line.contains("413"),
+        "expected 413 Payload Too Large status line for chunked overflow, got: {resp_str}"
+    );
+
+    // 3. Concurrent PATCH requests serialize on write_lock so the second gets 409 OFFSET_MISMATCH.
+    let conc_created = tus_create_upload(
+        &client,
+        &server,
+        &cookie,
+        100,
+        &meta_filename_and_rel("conc.bin", None),
+    )
+    .await;
+    assert_eq!(conc_created.status(), StatusCode::CREATED);
+    let conc_loc = conc_created
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let p1_body = vec![0xAAu8; 50];
+    let p2_body = vec![0xBBu8; 50];
+    let (r1, r2) = tokio::join!(
+        client
+            .patch(format!("{}{conc_loc}", server.base_url()))
+            .header(COOKIE, &cookie)
+            .header("Tus-Resumable", "1.0.0")
+            .header(CONTENT_TYPE, "application/offset+octet-stream")
+            .header("Upload-Offset", "0")
+            .body(p1_body)
+            .send(),
+        client
+            .patch(format!("{}{conc_loc}", server.base_url()))
+            .header(COOKIE, &cookie)
+            .header("Tus-Resumable", "1.0.0")
+            .header(CONTENT_TYPE, "application/offset+octet-stream")
+            .header("Upload-Offset", "0")
+            .body(p2_body)
+            .send(),
+    );
+    let mut statuses = [r1.unwrap().status(), r2.unwrap().status()];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::CONFLICT]);
 
     server.shutdown().await;
 }

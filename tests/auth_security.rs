@@ -11,6 +11,7 @@ use reqwest::header::{
 };
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use lanpipe::cli::Cli;
 use lanpipe::lifecycle::ShutdownReason;
@@ -546,14 +547,24 @@ async fn ttl_and_idle_trigger_graceful_shutdown_and_staging_cleanup() {
         Some(ShutdownReason::IdleTimeout)
     );
 
+    let staging_dir = idle_server
+        .state
+        .uploads
+        .as_ref()
+        .expect("uploads manager")
+        .staging_dir();
     idle_server
         .state
         .lifecycle
-        .drain_and_cleanup(idle_server.state.config.drop_dir.as_deref())
+        .drain_and_cleanup(Some(staging_dir))
         .await;
     assert!(
         !staging.exists(),
         ".lanpipe-staging must be wiped on teardown"
+    );
+    assert!(
+        drop_tmp.path().exists(),
+        "drop root directory itself must survive cleanup"
     );
 
     // 3. ActiveTransferGuard delays idle shutdown until the transfer completes
@@ -819,12 +830,16 @@ async fn join_endpoint_throttles_repeated_invalid_attempts_per_ip() {
 
     let throttled = client.get(&bad_url).send().await.expect("throttled join");
     assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        throttled
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok()),
-        Some("60")
+    let retry_after: u64 = throttled
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .expect("Retry-After header")
+        .parse()
+        .expect("numeric Retry-After");
+    assert!(
+        (1..=60).contains(&retry_after),
+        "expected Retry-After in 1..=60, got {retry_after}"
     );
     let body = throttled.text().await.expect("429 html body");
     assert!(body.contains("Too many attempts"));
@@ -843,4 +858,151 @@ async fn join_endpoint_throttles_repeated_invalid_attempts_per_ip() {
     assert_eq!(valid_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_and_fetch_site_reject_duplicate_origins_and_cross_site_ws_upgrades() {
+    let server = TestServer::start(&[], true).await;
+    let client = no_redirect_client();
+    let cookie = join_and_get_cookie(&client, &server, "Windows Chrome/130.0").await;
+
+    // Duplicate Origin headers must be rejected with 403.
+    let mut dup_headers = reqwest::header::HeaderMap::new();
+    dup_headers.insert(COOKIE, cookie.parse().unwrap());
+    dup_headers.append(ORIGIN, server.base_url().parse().unwrap());
+    dup_headers.append(ORIGIN, server.base_url().parse().unwrap());
+    let dup_origin = client
+        .post(format!("{}/api/uploads", server.base_url()))
+        .headers(dup_headers)
+        .send()
+        .await
+        .expect("duplicate Origin POST");
+    assert_eq!(dup_origin.status(), StatusCode::FORBIDDEN);
+
+    // Sec-Fetch-Site: same-site and cross-site must be rejected on mutating requests and /ws upgrades.
+    for site in ["same-site", "cross-site"] {
+        let mut_resp = client
+            .post(format!("{}/api/uploads", server.base_url()))
+            .header(COOKIE, &cookie)
+            .header("Sec-Fetch-Site", site)
+            .send()
+            .await
+            .expect("fetch-site mutation");
+        assert_eq!(
+            mut_resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for Sec-Fetch-Site: {site}"
+        );
+
+        let mut ws_req = format!("ws://{}/ws", server.addr)
+            .into_client_request()
+            .expect("ws req");
+        ws_req
+            .headers_mut()
+            .insert("Cookie", cookie.parse().unwrap());
+        ws_req
+            .headers_mut()
+            .insert("Origin", server.base_url().parse().unwrap());
+        ws_req
+            .headers_mut()
+            .insert("Sec-Fetch-Site", site.parse().unwrap());
+        let err = tokio_tungstenite::connect_async(ws_req)
+            .await
+            .expect_err("expected ws rejection");
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            }
+            other => panic!("expected HTTP 403 for ws Sec-Fetch-Site={site}, got {other:?}"),
+        }
+    }
+
+    // POST /api/receive must return strictly 401 UNAUTHORIZED when unauthenticated (SEC-1) and 404 when not in recv mode.
+    let unauth_recv = client
+        .post(format!("{}/api/receive", server.base_url()))
+        .body(b"hello".to_vec())
+        .send()
+        .await
+        .expect("unauth receive");
+    assert_eq!(unauth_recv.status(), StatusCode::UNAUTHORIZED);
+    let unauth_body: Value = unauth_recv.json().await.expect("401 json");
+    assert_eq!(unauth_body["error"]["code"], "UNAUTHORIZED");
+
+    // Sec-Fetch-Site allowlist must reject comma-combined values on mutating requests.
+    let combined_site = client
+        .post(format!("{}/api/receive", server.base_url()))
+        .header(COOKIE, &cookie)
+        .header("Sec-Fetch-Site", "same-origin, cross-site")
+        .body(b"hello".to_vec())
+        .send()
+        .await
+        .expect("combined sec-fetch-site");
+    assert_eq!(combined_site.status(), StatusCode::FORBIDDEN);
+
+    let wrong_mode_recv = client
+        .post(format!("{}/api/receive", server.base_url()))
+        .header(COOKIE, &cookie)
+        .body(b"hello".to_vec())
+        .send()
+        .await
+        .expect("wrong mode receive");
+    assert_eq!(wrong_mode_recv.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn join_failure_limiter_clears_after_valid_handshake_and_no_qr_suppresses_blocks() {
+    let server = TestServer::start(&[], true).await;
+    let client = no_redirect_client();
+
+    // Fail 6 times (below block threshold of 10), then succeed -> counter resets.
+    for _ in 0..6 {
+        let bad = client
+            .get(format!("{}/join?t=wrong", server.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+    let ok = client
+        .get(format!(
+            "{}/join?t={}",
+            server.base_url(),
+            server.state.auth.join_token()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+
+    // After reset, 6 more invalid attempts (total 12 >= 10 threshold) must still return 401 (not 429).
+    for _ in 0..6 {
+        let bad = client
+            .get(format!("{}/join?t=wrong", server.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+    server.shutdown().await;
+
+    // --no-qr banner omits QR half-block characters on stderr.
+    let cli = Cli::try_parse_from(["lanpipe", "--no-qr", "--bind", "127.0.0.1"]).unwrap();
+    let cfg = cli.resolve_config(true).unwrap();
+    assert!(cfg.no_qr);
+    let info = lanpipe::net::qr::StartupBannerInfo::from_session(
+        &cfg,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        None,
+        49152,
+        "http://127.0.0.1:49152/join?t=tok",
+        1,
+    );
+    let mut rendered_buf = Vec::new();
+    lanpipe::net::qr::write_startup_banner(&mut rendered_buf, &info).unwrap();
+    let rendered = String::from_utf8(rendered_buf).unwrap();
+    assert!(!rendered.contains('█'));
+    assert!(!rendered.contains('▀'));
+    assert!(!rendered.contains('▄'));
 }

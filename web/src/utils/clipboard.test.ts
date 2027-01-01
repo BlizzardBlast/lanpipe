@@ -2,18 +2,39 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { copyText } from "./clipboard";
 
 describe("copyText plain-HTTP clipboard resilience (FR-5.2)", () => {
+  const originalDescriptors: Array<{
+    target: object;
+    key: string;
+    descriptor: PropertyDescriptor | undefined;
+  }> = [];
+
+  function defineTempProp(target: object, key: string, value: unknown) {
+    originalDescriptors.push({
+      target,
+      key,
+      descriptor: Object.getOwnPropertyDescriptor(target, key),
+    });
+    Object.defineProperty(target, key, { value, configurable: true });
+  }
+
   afterEach(() => {
+    while (originalDescriptors.length > 0) {
+      const entry = originalDescriptors.pop();
+      if (!entry) break;
+      if (entry.descriptor) {
+        Object.defineProperty(entry.target, entry.key, entry.descriptor);
+      } else {
+        delete (entry.target as Record<string, unknown>)[entry.key];
+      }
+    }
     document.body.innerHTML = "";
     vi.restoreAllMocks();
   });
 
   it("uses navigator.clipboard.writeText in a secure context", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
-    Object.defineProperty(navigator, "clipboard", {
-      value: { writeText },
-      configurable: true,
-    });
+    defineTempProp(window, "isSecureContext", true);
+    defineTempProp(navigator, "clipboard", { writeText });
 
     const ok = await copyText("hello secure");
     expect(ok).toBe(true);
@@ -21,12 +42,9 @@ describe("copyText plain-HTTP clipboard resilience (FR-5.2)", () => {
   });
 
   it("falls back to execCommand('copy') over plain HTTP and restores focus", async () => {
-    Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
+    defineTempProp(window, "isSecureContext", false);
     const execCommand = vi.fn().mockReturnValue(true);
-    Object.defineProperty(document, "execCommand", {
-      value: execCommand,
-      configurable: true,
-    });
+    defineTempProp(document, "execCommand", execCommand);
 
     const btn = document.createElement("button");
     document.body.appendChild(btn);
@@ -40,11 +58,8 @@ describe("copyText plain-HTTP clipboard resilience (FR-5.2)", () => {
   });
 
   it("returns false cleanly when both clipboard paths fail", async () => {
-    Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
-    Object.defineProperty(document, "execCommand", {
-      value: vi.fn().mockReturnValue(false),
-      configurable: true,
-    });
+    defineTempProp(window, "isSecureContext", false);
+    defineTempProp(document, "execCommand", vi.fn().mockReturnValue(false));
 
     const ok = await copyText("fallback");
     expect(ok).toBe(false);

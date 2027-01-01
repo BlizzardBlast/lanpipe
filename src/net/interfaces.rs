@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use if_addrs::IfOperStatus;
@@ -20,9 +20,20 @@ pub struct InterfaceCandidate {
     pub score: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ipv6Candidate {
+    pub name: String,
+    pub ip: Ipv6Addr,
+    pub is_p2p: bool,
+    pub score: i32,
+}
+
 #[derive(Debug)]
 pub struct NetworkState {
     candidates: Vec<InterfaceCandidate>,
+    dual_stack_ipv4: Vec<InterfaceCandidate>,
+    ipv6_candidates: Vec<Ipv6Addr>,
+    ipv6_named: Vec<Ipv6Candidate>,
     selected_idx: AtomicUsize,
     explicit_bind: Option<IpAddr>,
     allowed_hosts: Vec<String>,
@@ -40,9 +51,12 @@ impl NetworkState {
                 }],
                 IpAddr::V6(_) => Vec::new(),
             };
-            let allowed_hosts = compute_allowed_hosts(Some(bind_ip), &candidates);
+            let allowed_hosts = compute_allowed_hosts(Some(bind_ip), &candidates, &[]);
             return Self {
                 candidates,
+                dual_stack_ipv4: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                ipv6_named: Vec::new(),
                 selected_idx: AtomicUsize::new(0),
                 explicit_bind: Some(bind_ip),
                 allowed_hosts,
@@ -50,12 +64,45 @@ impl NetworkState {
         }
 
         let raw = collect_os_interfaces();
+        if bind_ip.is_ipv6() {
+            let default_v6 = probe_default_route_ipv6();
+            let ipv6_named = rank_ipv6_interfaces(&raw, default_v6);
+            let ipv6_candidates: Vec<Ipv6Addr> = ipv6_named.iter().map(|c| c.ip).collect();
+            let dual_stack_ipv4 = if cfg!(unix) {
+                rank_interfaces(&raw, probe_default_route_ipv4())
+            } else {
+                Vec::new()
+            };
+            let allowed_hosts =
+                compute_allowed_hosts(Some(bind_ip), &dual_stack_ipv4, &ipv6_candidates);
+            let fallback = if ipv6_candidates.is_empty() {
+                dual_stack_ipv4
+                    .first()
+                    .map(|c| IpAddr::V4(c.ip))
+                    .or(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)))
+            } else {
+                None
+            };
+            return Self {
+                candidates: Vec::new(),
+                dual_stack_ipv4,
+                ipv6_candidates,
+                ipv6_named,
+                selected_idx: AtomicUsize::new(0),
+                explicit_bind: fallback,
+                allowed_hosts,
+            };
+        }
+
         let default_route_ip = probe_default_route_ipv4();
         let candidates = rank_interfaces(&raw, default_route_ip);
-        let allowed_hosts = compute_allowed_hosts(None, &candidates);
+        let allowed_hosts = compute_allowed_hosts(None, &candidates, &[]);
 
         Self {
             candidates,
+            dual_stack_ipv4: Vec::new(),
+            ipv6_candidates: Vec::new(),
+            ipv6_named: Vec::new(),
             selected_idx: AtomicUsize::new(0),
             explicit_bind: None,
             allowed_hosts,
@@ -63,9 +110,12 @@ impl NetworkState {
     }
 
     pub fn from_candidates(candidates: Vec<InterfaceCandidate>) -> Self {
-        let allowed_hosts = compute_allowed_hosts(None, &candidates);
+        let allowed_hosts = compute_allowed_hosts(None, &candidates, &[]);
         Self {
             candidates,
+            dual_stack_ipv4: Vec::new(),
+            ipv6_candidates: Vec::new(),
+            ipv6_named: Vec::new(),
             selected_idx: AtomicUsize::new(0),
             explicit_bind: None,
             allowed_hosts,
@@ -76,35 +126,131 @@ impl NetworkState {
         &self.candidates
     }
 
+    /// Reachable IPv4 candidates (primary in IPv4 mode, dual-stack IPv4 in Unix `--bind ::` mode).
     #[must_use]
-    pub fn active_ip(&self) -> IpAddr {
+    pub fn ipv4_candidates(&self) -> &[InterfaceCandidate] {
+        if !self.candidates.is_empty() {
+            &self.candidates
+        } else {
+            &self.dual_stack_ipv4
+        }
+    }
+
+    #[must_use]
+    pub fn ipv6_candidates(&self) -> &[Ipv6Addr] {
+        &self.ipv6_candidates
+    }
+
+    #[must_use]
+    pub fn ipv6_named_candidates(&self) -> &[Ipv6Candidate] {
+        &self.ipv6_named
+    }
+
+    /// All reachable bound IPs for TLS Subject Alternative Names (`--bind ::` includes dual-stack IPv4).
+    #[must_use]
+    pub fn tls_san_ips(&self) -> Vec<IpAddr> {
+        let mut ips = Vec::new();
+        for c in &self.candidates {
+            let ip = IpAddr::V4(c.ip);
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        for c in &self.dual_stack_ipv4 {
+            let ip = IpAddr::V4(c.ip);
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        for v6 in &self.ipv6_candidates {
+            let ip = IpAddr::V6(*v6);
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        let active = self.active_ip();
+        if !ips.contains(&active) {
+            ips.push(active);
+        }
+        ips
+    }
+
+    #[must_use]
+    pub fn candidate_count(&self) -> usize {
+        if !self.ipv6_candidates.is_empty() {
+            self.ipv6_candidates.len()
+        } else {
+            self.candidates.len()
+        }
+    }
+
+    #[must_use]
+    pub fn active_iface_name(&self) -> Option<&str> {
         if let Some(ip) = self.explicit_bind {
-            return ip;
+            if let Some(c) = self.candidates.first() {
+                return Some(c.name.as_str());
+            }
+            if let IpAddr::V4(v4) = ip
+                && let Some(c) = self.dual_stack_ipv4.iter().find(|c| c.ip == v4)
+            {
+                return Some(c.name.as_str());
+            }
+            return None;
+        }
+        if !self.ipv6_named.is_empty() {
+            let idx = self.selected_idx.load(AtomicOrdering::Acquire);
+            let effective_idx = if idx < self.ipv6_named.len() { idx } else { 0 };
+            return Some(self.ipv6_named[effective_idx].name.as_str());
+        }
+        self.active_candidate().map(|c| c.name.as_str())
+    }
+
+    #[must_use]
+    pub fn active_snapshot(&self) -> (IpAddr, Option<&InterfaceCandidate>, usize) {
+        if let Some(ip) = self.explicit_bind {
+            return (ip, self.candidates.first(), 0);
+        }
+        if !self.ipv6_candidates.is_empty() {
+            let idx = self.selected_idx.load(AtomicOrdering::Acquire);
+            let effective_idx = if idx < self.ipv6_candidates.len() {
+                idx
+            } else {
+                0
+            };
+            return (
+                IpAddr::V6(self.ipv6_candidates[effective_idx]),
+                None,
+                effective_idx,
+            );
         }
         let idx = self.selected_idx.load(AtomicOrdering::Acquire);
-        self.candidates
-            .get(idx)
-            .or_else(|| self.candidates.first())
+        let candidate = self.candidates.get(idx).or_else(|| self.candidates.first());
+        let ip = candidate
             .map(|c| IpAddr::V4(c.ip))
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let effective_idx = if self.candidates.get(idx).is_some() {
+            idx
+        } else {
+            0
+        };
+        (ip, candidate, effective_idx)
+    }
+
+    #[must_use]
+    pub fn active_ip(&self) -> IpAddr {
+        self.active_snapshot().0
     }
 
     #[must_use]
     pub fn active_candidate(&self) -> Option<&InterfaceCandidate> {
-        let idx = self.selected_idx.load(AtomicOrdering::Acquire);
-        self.candidates.get(idx).or_else(|| self.candidates.first())
+        self.active_snapshot().1
     }
 
-    #[must_use]
-    pub fn active_index(&self) -> usize {
-        self.selected_idx.load(AtomicOrdering::Acquire)
-    }
-
-    pub fn cycle_next(&self) -> Option<&InterfaceCandidate> {
-        if self.candidates.is_empty() || self.explicit_bind.is_some() {
-            return self.active_candidate();
+    fn advance_index(&self) -> Option<usize> {
+        let len = self.candidate_count();
+        if len == 0 || self.explicit_bind.is_some() {
+            return None;
         }
-        let len = self.candidates.len();
         let mut current = self.selected_idx.load(AtomicOrdering::Acquire);
         loop {
             let next = (current + 1) % len;
@@ -114,10 +260,25 @@ impl NetworkState {
                 AtomicOrdering::AcqRel,
                 AtomicOrdering::Acquire,
             ) {
-                Ok(_) => return self.candidates.get(next),
+                Ok(_) => return Some(next),
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    pub fn cycle_next(&self) -> Option<&InterfaceCandidate> {
+        let Some(next) = self.advance_index() else {
+            return self.active_candidate();
+        };
+        self.candidates.get(next)
+    }
+
+    pub fn cycle_next_ip(&self) -> Option<IpAddr> {
+        let next = self.advance_index()?;
+        if !self.ipv6_candidates.is_empty() {
+            return self.ipv6_candidates.get(next).copied().map(IpAddr::V6);
+        }
+        self.candidates.get(next).map(|c| IpAddr::V4(c.ip))
     }
 
     #[must_use]
@@ -126,21 +287,131 @@ impl NetworkState {
     }
 }
 
+/// Probe OS default outbound IPv6 address via a non-transmitting UDP connect.
+pub fn probe_default_route_ipv6() -> Option<Ipv6Addr> {
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    let target = std::net::SocketAddrV6::new(
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+        80,
+        0,
+        0,
+    );
+    socket.connect(target).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V6(ip)
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_unicast_link_local() =>
+        {
+            Some(ip)
+        }
+        _ => None,
+    }
+}
+
+fn rank_ipv6_interfaces(
+    raw: &[RawInterface],
+    default_route_ip: Option<Ipv6Addr>,
+) -> Vec<Ipv6Candidate> {
+    let mut scored: Vec<Ipv6Candidate> = raw
+        .iter()
+        .filter_map(|iface| {
+            if !iface.is_up || iface.is_loopback {
+                return None;
+            }
+            let IpAddr::V6(v6) = iface.ip else {
+                return None;
+            };
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some()
+            {
+                return None;
+            }
+            let score = score_ipv6_interface(&iface.name, v6, iface.is_p2p, default_route_ip);
+            Some(Ipv6Candidate {
+                name: iface.name.clone(),
+                ip: v6,
+                is_p2p: iface.is_p2p,
+                score,
+            })
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+
+    let mut deduped: Vec<Ipv6Candidate> = Vec::with_capacity(scored.len());
+    for candidate in scored {
+        if !deduped.iter().any(|c| c.ip == candidate.ip) {
+            deduped.push(candidate);
+        }
+    }
+    deduped
+}
+
+fn score_ipv6_interface(
+    name: &str,
+    ip: Ipv6Addr,
+    is_p2p: bool,
+    default_route_ip: Option<Ipv6Addr>,
+) -> i32 {
+    let lower = name.to_ascii_lowercase();
+    let is_virtual = is_virtual_or_tunnel_name_lower(&lower);
+    let mut score = 0;
+
+    // Prefer ULA (fc00::/7) slightly over global routable on LAN, matching RFC1918 bias.
+    let seg0 = ip.segments()[0];
+    if (seg0 & 0xfe00) == 0xfc00 {
+        score += 100;
+    } else {
+        score += 80;
+    }
+
+    if is_physical_name_lower(&lower) && !is_virtual {
+        score += 40;
+    }
+
+    if default_route_ip == Some(ip) {
+        score += 25;
+    }
+
+    if is_p2p || is_virtual {
+        score -= 150;
+    }
+
+    score
+}
+
+#[cfg(test)]
+fn collect_ipv6_candidates(raw: &[RawInterface]) -> Vec<Ipv6Addr> {
+    rank_ipv6_interfaces(raw, None)
+        .into_iter()
+        .map(|c| c.ip)
+        .collect()
+}
+
 fn compute_allowed_hosts(
     explicit_bind: Option<IpAddr>,
     candidates: &[InterfaceCandidate],
+    ipv6_candidates: &[Ipv6Addr],
 ) -> Vec<String> {
     let mut hosts = Vec::new();
-    let include_loopback = explicit_bind.is_none_or(|ip| ip.is_loopback());
+    let include_loopback = explicit_bind.is_none_or(|ip| ip.is_loopback() || ip.is_unspecified());
     if include_loopback {
         hosts.extend([
             "127.0.0.1".to_owned(),
-            "::1".to_owned(),
             "[::1]".to_owned(),
             "localhost".to_owned(),
         ]);
     }
-    if let Some(ip) = explicit_bind {
+    if let Some(ip) = explicit_bind
+        && !ip.is_unspecified()
+    {
         let formatted = format_host_ip(ip);
         if !hosts.contains(&formatted) {
             hosts.push(formatted);
@@ -148,6 +419,12 @@ fn compute_allowed_hosts(
     }
     for c in candidates {
         let s = c.ip.to_string();
+        if !hosts.contains(&s) {
+            hosts.push(s);
+        }
+    }
+    for v6 in ipv6_candidates {
+        let s = format_host_ip(IpAddr::V6(*v6));
         if !hosts.contains(&s) {
             hosts.push(s);
         }
@@ -160,6 +437,15 @@ pub fn format_host_ip(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+#[must_use]
+pub fn format_host_port(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -188,7 +474,9 @@ pub fn collect_os_interfaces() -> Vec<RawInterface> {
 /// Probe OS default outbound IPv4 address via a non-transmitting UDP connect.
 pub fn probe_default_route_ipv4() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect("1.1.1.1:80").ok()?;
+    socket
+        .connect(std::net::SocketAddr::from(([1, 1, 1, 1], 80)))
+        .ok()?;
     match socket.local_addr().ok()?.ip() {
         IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
         _ => None,
@@ -208,7 +496,12 @@ pub fn rank_interfaces(
             let IpAddr::V4(ip) = iface.ip else {
                 return None;
             };
-            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+            if ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+            {
                 return None;
             }
             let score = score_interface(&iface.name, ip, iface.is_p2p, default_route_ip);
@@ -245,13 +538,15 @@ pub fn score_interface(
     is_p2p: bool,
     default_route_ip: Option<Ipv4Addr>,
 ) -> i32 {
+    let lower = name.to_ascii_lowercase();
+    let is_virtual = is_virtual_or_tunnel_name_lower(&lower);
     let mut score = 0;
 
     if is_rfc1918(ip) {
         score += 100;
     }
 
-    if is_physical_name(name) && !is_virtual_or_tunnel_name(name) {
+    if is_physical_name_lower(&lower) && !is_virtual {
         score += 40;
     }
 
@@ -259,7 +554,7 @@ pub fn score_interface(
         score += 25;
     }
 
-    if is_p2p || is_virtual_or_tunnel_name(name) {
+    if is_p2p || is_virtual {
         score -= 150;
     }
 
@@ -295,33 +590,19 @@ fn subnet_tie_rank(ip: Ipv4Addr) -> u8 {
     }
 }
 
-fn is_physical_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    const PHYSICAL_PREFIXES: &[&str] = &["en", "eth", "wlan", "wlp", "wi-fi", "wifi", "ethernet"];
+fn is_physical_name_lower(lower: &str) -> bool {
+    const PHYSICAL_PREFIXES: &[&str] = &[
+        "en", "eth", "wlan", "wlp", "wlo", "wls", "wlx", "wi-fi", "wifi", "ethernet",
+    ];
     PHYSICAL_PREFIXES
         .iter()
         .any(|prefix| lower.starts_with(prefix))
 }
 
-fn is_virtual_or_tunnel_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+fn is_virtual_or_tunnel_name_lower(lower: &str) -> bool {
     const DENY_PREFIXES: &[&str] = &[
-        "utun",
-        "wg",
-        "tun",
-        "tap",
-        "tailscale",
-        "zt",
-        "docker",
-        "br-",
-        "veth",
-        "cni",
-        "flannel",
-        "virbr",
-        "vmnet",
-        "vboxnet",
-        "vethernet",
-        "wsl",
+        "utun", "wg", "tun", "tap", "zt", "podman", "br-", "bridge", "lxcbr", "lxdbr", "incusbr",
+        "veth", "cni", "flannel", "virbr", "vmnet", "vboxnet",
     ];
     if lower == "lo"
         || lower
@@ -490,5 +771,34 @@ mod tests {
         let loopback = NetworkState::discover(IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert!(loopback.allowed_hosts().iter().any(|h| h == "127.0.0.1"));
         assert!(loopback.allowed_hosts().iter().any(|h| h == "localhost"));
+    }
+
+    #[test]
+    fn collect_ipv6_candidates_skips_ipv4_mapped_and_link_local() {
+        let raw = vec![
+            RawInterface {
+                name: "eth0".to_owned(),
+                ip: IpAddr::V6("::ffff:192.168.1.5".parse().unwrap()),
+                is_loopback: false,
+                is_p2p: false,
+                is_up: true,
+            },
+            RawInterface {
+                name: "eth0".to_owned(),
+                ip: IpAddr::V6("fe80::1".parse().unwrap()),
+                is_loopback: false,
+                is_p2p: false,
+                is_up: true,
+            },
+            RawInterface {
+                name: "eth0".to_owned(),
+                ip: IpAddr::V6("fd00::42".parse().unwrap()),
+                is_loopback: false,
+                is_p2p: false,
+                is_up: true,
+            },
+        ];
+        let v6 = collect_ipv6_candidates(&raw);
+        assert_eq!(v6, vec!["fd00::42".parse::<Ipv6Addr>().unwrap()]);
     }
 }

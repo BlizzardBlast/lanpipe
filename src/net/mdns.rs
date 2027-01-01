@@ -24,8 +24,13 @@ pub fn mdns_service_type(tls: bool) -> &'static str {
 
 /// Announces the active `lanpipe` session via RFC 6762 mDNS (`FR-2.3`) and unregisters
 /// cleanly during graceful shutdown (`NFR-6`).
+#[derive(Clone)]
 pub struct MdnsAnnouncer {
     daemon: ServiceDaemon,
+    service_type: &'static str,
+    instance_name: String,
+    host_fqdn: String,
+    port: u16,
     fullname: String,
     hostname: String,
 }
@@ -34,31 +39,56 @@ impl MdnsAnnouncer {
     pub fn start(session_id: Uuid, tls: bool, ip: IpAddr, port: u16) -> Result<Self, String> {
         let hostname = format_mdns_hostname(session_id);
         let host_fqdn = format!("{hostname}.");
-        let instance_name = hostname.trim_end_matches(".local");
+        let instance_name = hostname.trim_end_matches(".local").to_owned();
         let service_type = mdns_service_type(tls);
 
         let daemon =
             ServiceDaemon::new().map_err(|err| format!("failed to start mDNS daemon: {err}"))?;
-        let info = ServiceInfo::new(
+        let info = match ServiceInfo::new(
             service_type,
-            instance_name,
+            &instance_name,
             &host_fqdn,
             ip,
             port,
             None::<HashMap<String, String>>,
-        )
-        .map_err(|err| format!("failed to construct mDNS service record: {err}"))?;
+        ) {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = daemon.shutdown();
+                return Err(format!("failed to construct mDNS service record: {err}"));
+            }
+        };
         let fullname = info.get_fullname().to_owned();
 
-        daemon
-            .register(info)
-            .map_err(|err| format!("failed to register mDNS service: {err}"))?;
+        if let Err(err) = daemon.register(info) {
+            let _ = daemon.shutdown();
+            return Err(format!("failed to register mDNS service: {err}"));
+        }
 
         Ok(Self {
             daemon,
+            service_type,
+            instance_name,
+            host_fqdn,
+            port,
             fullname,
             hostname,
         })
+    }
+
+    pub fn update_ip(&self, ip: IpAddr) -> Result<(), String> {
+        let info = ServiceInfo::new(
+            self.service_type,
+            &self.instance_name,
+            &self.host_fqdn,
+            ip,
+            self.port,
+            None::<HashMap<String, String>>,
+        )
+        .map_err(|err| format!("failed to construct updated mDNS service record: {err}"))?;
+        self.daemon
+            .register(info)
+            .map_err(|err| format!("failed to update mDNS service: {err}"))
     }
 
     #[must_use]

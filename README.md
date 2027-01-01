@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/BlizzardBlast/lanpipe/main/install.
 
 **Manual download:** Grab the archive for your platform from [GitHub Releases](https://github.com/BlizzardBlast/lanpipe/releases/latest), extract it, and run `lanpipe.exe` (Windows) or `lanpipe` (macOS/Linux).
 
-> Both installers support `LANPIPE_VERSION` (e.g. `0.1.0`) and `LANPIPE_INSTALL_DIR` overrides. On Windows, you can also pass `-Version`, `-InstallDir`, or `-NoModifyPath` (`LANPIPE_NO_MODIFY_PATH=1`).
+> Both installers support `LANPIPE_VERSION` (e.g. `0.1.0`) and `LANPIPE_INSTALL_DIR` overrides. On Windows, you can also pass `-Version`, `-InstallDir`, or `-NoModifyPath` (`LANPIPE_NO_MODIFY_PATH=1`) using `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/BlizzardBlast/lanpipe/main/install.ps1))) -Version 0.1.0 -NoModifyPath` (or after downloading `install.ps1`).
 
 ---
 
@@ -136,7 +136,7 @@ Measured on the stripped Windows `x86_64` release binary (`lto = "thin"`, `opt-l
 | Cold startup to QR (median of 10 runs) | `<= 150 ms` (`NFR-2`) | **`30.8 ms`** (min `26.21 ms`, max `73.86 ms`) |
 | 2 GiB download + 2 GiB `tus` upload RSS | Idle `<= 25 MiB`, Peak `<= 60 MiB` (`NFR-1`) | Idle **`8.04 MiB`**, Peak **`11.42 MiB`** |
 | Loopback throughput | Baseline (`NFR-3`) | Download **`520.4 MiB/s`**, disk-synced `tus` upload **`91.8 MiB/s`** |
-| Embedded Preact SPA bundle (gzipped) | `< 100 KiB` | **`25.31 kB`** (zero external assets) |
+| Embedded Preact SPA bundle (gzipped) | `< 100 KiB` | **`30.61 KiB`** (`31.34 kB`, zero external assets) |
 
 ---
 
@@ -155,10 +155,10 @@ lanpipe/
 ├── SECURITY.md               # Security policy & threat posture
 ├── .github/                  # CI & release workflows, PR & issue templates
 │   └── workflows/
-│       ├── ci.yml            # Format, Frontend, MSRV 1.88, Linux/macOS/Windows clippy & test
+│       ├── ci.yml            # Format, Scripts, Frontend, MSRV 1.88, Linux/macOS/Windows clippy & test, Audit
 │       └── release.yml       # Tag-triggered cross-platform release builds & SHA-256 sums
 ├── docs/                     # Complete design specification (PRD, SRS, Architecture, API, ADRs)
-├── web/                      # Preact + TypeScript + Vite embedded SPA (25.31 kB gzipped)
+├── web/                      # Preact + TypeScript + Vite embedded SPA (30.61 KiB gzipped)
 ├── src/
 │   ├── main.rs               # CLI entrypoint, Tokio runtime, signal & stdio wiring
 │   ├── lib.rs                # Library exports for in-process integration testing
@@ -204,7 +204,7 @@ Full design specifications live in [`docs/`](docs/README.md) and [`AGENTS.md`](A
 
 ### Build & Install from Source
 
-Requires Rust `1.88.0+` (Edition 2024) and Node.js `20+` with npm (or pass `--features dev-no-web` for backend-only compilation):
+Requires Rust `1.88.0+` (Edition 2024) and Node.js `24+` with npm (or pass `--features dev-no-web` for backend-only compilation):
 
 ```bash
 # 1. Build the embedded SPA once
@@ -219,11 +219,18 @@ cargo install --path . --locked
 Before opening or updating a pull request, run all verification gates:
 
 ```bash
-cd web && npm ci && npm run typecheck && npm run test && npm run build && cd ..
+cd web && npm ci && npm run check && npm run typecheck && npm run test && npm run build && cd ..
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets
+cargo test --locked --all-targets --features dev-no-web
+cargo test --doc --locked
+# Installer scripts (when modified):
+sh -n install.sh && shellcheck -s sh install.sh
+# Plus PowerShell AST parse of install.ps1
+# Security audits (when dependencies change):
+# cargo audit && cd web && npm audit --omit=dev --audit-level=high
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for engineering invariants and conventions.

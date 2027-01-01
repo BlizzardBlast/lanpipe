@@ -22,7 +22,7 @@ Violating any invariant below is a blocking defect:
    - Never construct filesystem paths directly from URL segments. Every shared file or directory MUST be looked up by an opaque `ResourceId` in `ResourceRegistry`.
 3. **Constant Memory O(1) Streaming (`NFR-1`, `ADR-002`):**
    - Never buffer an entire uploaded file, downloaded file, ZIP archive, or proxied HTTP body in memory (`Vec<u8>` or `Bytes` collect).
-   - All file transfers MUST stream through bounded chunks (`64 KiB`–`256 KiB`) directly to/from `tokio::fs::File` or `tokio::io::duplex`.
+   - All file transfers MUST stream through bounded chunks (`64 KiB`–`256 KiB`) directly to/from `tokio::fs::File` or bounded `tokio::sync::mpsc::channel` (`ChannelAsyncWriter`).
 4. **Dedicated Port Per Reverse Proxy (`FR-6.2`, `ADR-001`):**
    - Never mount `--proxy` targets under a subpath like `/preview/3000/`.
    - Each proxy target binds its own ephemeral TCP listener on `0.0.0.0:0` (or user-configured bind IP) and reuses the exact same session cookie auth middleware.
@@ -78,23 +78,31 @@ Implement strictly in milestone order (`M0` -> `M1` -> `M2` -> `M3` -> `M4` -> `
 Before declaring ANY milestone complete, run and pass ALL commands below with zero warnings/errors:
 
 ```bash
-# 1. Frontend typecheck & production build (from M1 onward)
-cd web && npm ci && npm run typecheck && npm run build && cd ..
+# 1. Frontend linting, typecheck, unit tests & production build
+cd web && npm ci && npm run check && npm run typecheck && npm run test && npm run build && cd ..
 
 # 2. Rust formatting & strict linting
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 
-# 3. Unit & integration tests
-cargo test --all-targets
+# 3. Unit, integration & doc tests
+cargo test --locked --all-targets
+cargo test --locked --all-targets --features dev-no-web
+cargo test --doc --locked
 
-# 4. Security & audit checks (when cargo-audit / cargo-deny are installed)
+# 4. Installer script lint & syntax checks (when modified)
+sh -n install.sh && shellcheck -s sh install.sh
+# Plus PowerShell AST parse of install.ps1
+
+# 5. Security & audit checks (when cargo-audit / npm audit are available)
 # cargo audit
+# cd web && npm audit --omit=dev --audit-level=high
 ```
 
 ### Definition of Done (v1.0 Release)
-- [ ] All milestones `M0` through `M5` completed and passing CI gates.
-- [ ] Every `FR-*`, `NFR-*`, and `SEC-*` requirement in `docs/02-SRS.md` has passing automated or documented manual verification per `docs/09-TEST-AND-QA-PLAN.md`.
-- [ ] Release binary built with `--release` (`lto = "thin"`, `strip = true`) is under `15 MiB` (`NFR-4`).
-- [ ] Cold startup to QR print measured under `150 ms` (`NFR-2`).
-- [ ] 2+ GiB upload/download stress test completes with peak RSS under `60 MiB` (`NFR-1`).
+- [x] All milestones `M0` through `M5` completed and passing CI gates.
+- [ ] Every `FR-*`, `NFR-*`, and `SEC-*` requirement in `docs/02-SRS.md` has passing automated or documented manual verification per `docs/09-TEST-AND-QA-PLAN.md` (manual `NFR-7` real-device QA checklist pending).
+- [x] Release binary built with `--release` (`lto = "thin"`, `strip = true`) is under `15 MiB` (`NFR-4`).
+- [x] Cold startup to QR print measured under `150 ms` (`NFR-2`).
+- [x] 2+ GiB upload/download stress test completes with peak RSS under `60 MiB` (`NFR-1`).

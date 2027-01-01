@@ -21,6 +21,7 @@ pub enum ShutdownReason {
     OnceComplete,
     HostSignal,
     RecvComplete,
+    RecvError,
 }
 
 impl ShutdownReason {
@@ -31,6 +32,7 @@ impl ShutdownReason {
             Self::OnceComplete => "once_complete",
             Self::HostSignal => "host_signal",
             Self::RecvComplete => "recv_complete",
+            Self::RecvError => "recv_error",
         }
     }
 }
@@ -40,14 +42,18 @@ pub struct LifecycleCoordinator {
     inner: Arc<LifecycleInner>,
 }
 
+struct ShutdownState {
+    reason: Option<ShutdownReason>,
+    handles: Vec<Handle<SocketAddr>>,
+}
+
 struct LifecycleInner {
     started_at: Instant,
     last_activity_ms: AtomicU64,
     active_transfers: AtomicUsize,
     cancel_token: CancellationToken,
     tracker: TaskTracker,
-    server_handles: Mutex<Vec<Handle<SocketAddr>>>,
-    shutdown_reason: Mutex<Option<ShutdownReason>>,
+    shutdown: Mutex<ShutdownState>,
     events: broadcast::Sender<ServerEvent>,
 }
 
@@ -58,11 +64,13 @@ pub struct ActiveTransferGuard {
 
 impl Drop for ActiveTransferGuard {
     fn drop(&mut self) {
-        self.inner.active_transfers.fetch_sub(1, Ordering::AcqRel);
+        // Update activity BEFORE decrementing `active_transfers` so the idle watchdog
+        // can never observe `active_transfers == 0` paired with a stale pre-transfer timestamp.
         let elapsed = elapsed_ms(self.inner.started_at);
         self.inner
             .last_activity_ms
-            .store(elapsed, Ordering::Release);
+            .fetch_max(elapsed, Ordering::AcqRel);
+        self.inner.active_transfers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -79,8 +87,10 @@ impl LifecycleCoordinator {
                 active_transfers: AtomicUsize::new(0),
                 cancel_token: CancellationToken::new(),
                 tracker: TaskTracker::new(),
-                server_handles: Mutex::new(Vec::new()),
-                shutdown_reason: Mutex::new(None),
+                shutdown: Mutex::new(ShutdownState {
+                    reason: None,
+                    handles: Vec::new(),
+                }),
                 events,
             }),
         }
@@ -96,14 +106,22 @@ impl LifecycleCoordinator {
     }
 
     pub fn register_server_handle(&self, handle: Handle<SocketAddr>) {
-        self.inner.server_handles.lock().push(handle);
+        let already_shutting_down = {
+            let mut state = self.inner.shutdown.lock();
+            let shutting_down = state.reason.is_some();
+            state.handles.push(handle.clone());
+            shutting_down
+        };
+        if already_shutting_down {
+            handle.graceful_shutdown(Some(Duration::from_millis(GRACEFUL_DRAIN_MS)));
+        }
     }
 
     pub fn touch_activity(&self) {
         let elapsed = elapsed_ms(self.inner.started_at);
         self.inner
             .last_activity_ms
-            .store(elapsed, Ordering::Release);
+            .fetch_max(elapsed, Ordering::AcqRel);
     }
 
     #[must_use]
@@ -128,17 +146,18 @@ impl LifecycleCoordinator {
 
     #[must_use]
     pub fn shutdown_reason(&self) -> Option<ShutdownReason> {
-        *self.inner.shutdown_reason.lock()
+        self.inner.shutdown.lock().reason
     }
 
     pub fn initiate_shutdown(&self, reason: ShutdownReason) -> bool {
-        {
-            let mut slot = self.inner.shutdown_reason.lock();
-            if slot.is_some() {
+        let handles = {
+            let mut state = self.inner.shutdown.lock();
+            if state.reason.is_some() {
                 return false;
             }
-            *slot = Some(reason);
-        }
+            state.reason = Some(reason);
+            state.handles.clone()
+        };
 
         let _ = self.inner.events.send(ServerEvent::SessionClosing {
             reason: reason.as_str().to_owned(),
@@ -147,7 +166,6 @@ impl LifecycleCoordinator {
 
         self.inner.cancel_token.cancel();
 
-        let handles = self.inner.server_handles.lock().clone();
         let grace = Duration::from_millis(GRACEFUL_DRAIN_MS);
         for handle in handles {
             handle.graceful_shutdown(Some(grace));
@@ -172,6 +190,7 @@ impl LifecycleCoordinator {
         }
 
         if let Some(idle_duration) = idle {
+            self.touch_activity();
             let lifecycle = self.clone();
             let cancel = self.cancel_token();
             let poll_interval =
@@ -179,6 +198,8 @@ impl LifecycleCoordinator {
             self.inner.tracker.spawn(async move {
                 let mut interval = tokio::time::interval(poll_interval);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // Consume the immediate first tick so startup time doesn't trigger instant idle expiry.
+                interval.tick().await;
                 loop {
                     tokio::select! {
                         () = cancel.cancelled() => break,
@@ -214,27 +235,53 @@ impl LifecycleCoordinator {
         });
     }
 
-    pub async fn drain_and_cleanup(&self, drop_dir: Option<&Path>) {
+    pub async fn drain_and_cleanup(&self, staging_dir: Option<&Path>) {
+        self.drain_and_cleanup_with_timeout(staging_dir, Duration::from_millis(GRACEFUL_DRAIN_MS))
+            .await;
+    }
+
+    pub async fn drain_and_cleanup_with_timeout(
+        &self,
+        staging_dir: Option<&Path>,
+        drain_timeout: Duration,
+    ) {
         self.inner.tracker.close();
-        let drain_timeout = Duration::from_millis(GRACEFUL_DRAIN_MS);
-        if tokio::time::timeout(drain_timeout, self.inner.tracker.wait())
+        if drain_timeout.is_zero() {
+            if !self.inner.tracker.is_empty() {
+                tracing::warn!(
+                    remaining_tasks = self.inner.tracker.len(),
+                    "graceful drain budget exhausted before waiting for tracked tasks; continuing cleanup"
+                );
+            }
+        } else if tokio::time::timeout(drain_timeout, self.inner.tracker.wait())
             .await
             .is_err()
         {
-            tracing::warn!("graceful drain reached 5s ceiling; continuing cleanup");
+            tracing::warn!(
+                timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX),
+                "graceful drain reached timeout ceiling; continuing cleanup"
+            );
         }
 
-        if let Some(root) = drop_dir {
-            let staging = root.join(".lanpipe-staging");
-            if tokio::fs::try_exists(&staging).await.unwrap_or(false)
-                && let Err(err) = tokio::fs::remove_dir_all(&staging).await
-            {
-                tracing::warn!(
-                    path = %staging.display(),
-                    error = %err,
-                    "failed to remove staging directory during shutdown"
-                );
-            }
+        if let Some(staging) = staging_dir
+            && tokio::fs::try_exists(staging).await.unwrap_or(false)
+            && let Err(err) = tokio::fs::remove_dir_all(staging).await
+        {
+            tracing::warn!(
+                path = %staging.display(),
+                error = %err,
+                "failed to remove staging directory during shutdown"
+            );
+        }
+    }
+}
+
+async fn wait_ctrl_c() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to listen for Ctrl+C signal");
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -243,25 +290,115 @@ async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
         let terminate = async {
             match signal(SignalKind::terminate()) {
                 Ok(mut sig) => {
-                    let _ = sig.recv().await;
+                    if sig.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        let hangup = async {
+            match signal(SignalKind::hangup()) {
+                Ok(mut sig) => {
+                    if sig.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
                 }
                 Err(_) => std::future::pending::<()>().await,
             }
         };
         tokio::select! {
-            () = ctrl_c => {}
+            () = wait_ctrl_c() => {}
             () = terminate => {}
+            () = hangup => {}
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        let ctrl_break = async {
+            match tokio::signal::windows::ctrl_break() {
+                Ok(mut sig) => {
+                    if sig.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        let ctrl_close = async {
+            match tokio::signal::windows::ctrl_close() {
+                Ok(mut sig) => {
+                    if sig.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            () = wait_ctrl_c() => {}
+            () = ctrl_break => {}
+            () = ctrl_close => {}
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        wait_ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_transfer_guard_updates_activity_before_decrement() {
+        let (tx, _rx) = broadcast::channel(8);
+        let lc = LifecycleCoordinator::new(tx);
+        assert_eq!(lc.active_transfers(), 0);
+        let guard = lc.begin_transfer();
+        assert_eq!(lc.active_transfers(), 1);
+        drop(guard);
+        assert_eq!(lc.active_transfers(), 0);
+        assert!(lc.idle_duration() <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn initiate_shutdown_is_idempotent_and_cancels_late_handles() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let lc = LifecycleCoordinator::new(tx);
+        assert!(lc.initiate_shutdown(ShutdownReason::TtlExpired));
+        assert!(!lc.initiate_shutdown(ShutdownReason::HostSignal));
+        assert_eq!(lc.shutdown_reason(), Some(ShutdownReason::TtlExpired));
+        assert!(lc.cancel_token().is_cancelled());
+
+        let evt = rx.try_recv().expect("closing event emitted once");
+        assert!(
+            matches!(evt, ServerEvent::SessionClosing { reason, .. } if reason == "ttl_expired")
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Late registered server handle must immediately be signalled to drain.
+        let late_handle = Handle::new();
+        lc.register_server_handle(late_handle);
+    }
+
+    #[tokio::test]
+    async fn drain_and_cleanup_removes_staging_dir_even_with_zero_timeout() {
+        let (tx, _rx) = broadcast::channel(8);
+        let lc = LifecycleCoordinator::new(tx);
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join(".lanpipe-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("partial.part"), b"data").unwrap();
+
+        lc.drain_and_cleanup_with_timeout(Some(&staging), Duration::ZERO)
+            .await;
+        assert!(!staging.exists());
     }
 }

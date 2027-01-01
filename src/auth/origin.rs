@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -85,11 +87,11 @@ impl OriginPolicy {
         self.inner
             .allowed_hosts
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            .any(|allowed| allowed.eq_ignore_ascii_case(host.as_ref()))
     }
 }
 
-fn parse_origin(origin: &str) -> Option<(&str, &str, u16)> {
+fn parse_origin(origin: &str) -> Option<(&str, Cow<'_, str>, u16)> {
     let (scheme, authority) = origin.split_once("://")?;
     let default_port: u16 = if scheme.eq_ignore_ascii_case("http") {
         80
@@ -109,15 +111,13 @@ fn parse_origin(origin: &str) -> Option<(&str, &str, u16)> {
 
     if let Some(rest) = authority.strip_prefix('[') {
         let (ipv6_inner, after_bracket) = rest.split_once(']')?;
-        if ipv6_inner.is_empty() {
-            return None;
-        }
-        let host = &authority[..ipv6_inner.len() + 2];
+        let parsed_v6: Ipv6Addr = ipv6_inner.parse().ok()?;
+        let host = Cow::Owned(format!("[{parsed_v6}]"));
         let port = if after_bracket.is_empty() {
             default_port
         } else {
             let port_str = after_bracket.strip_prefix(':')?;
-            port_str.parse::<u16>().ok()?
+            parse_origin_port(port_str)?
         };
         return Some((scheme, host, port));
     }
@@ -127,11 +127,21 @@ fn parse_origin(origin: &str) -> Option<(&str, &str, u16)> {
             if host.is_empty() || host.contains(':') {
                 return None;
             }
-            let port = port_str.parse::<u16>().ok()?;
-            Some((scheme, host, port))
+            let port = parse_origin_port(port_str)?;
+            Some((scheme, Cow::Borrowed(host), port))
         }
-        None => Some((scheme, authority, default_port)),
+        None => Some((scheme, Cow::Borrowed(authority), default_port)),
     }
+}
+
+fn parse_origin_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    port_str.parse::<u16>().ok()
 }
 
 #[cfg(test)]
@@ -154,6 +164,7 @@ mod tests {
         assert!(policy.is_allowed("http://127.0.0.1:49152"));
         assert!(policy.is_allowed("http://localhost:49152"));
         assert!(policy.is_allowed("http://[::1]:49152"));
+        assert!(policy.is_allowed("http://[0:0:0:0:0:0:0:1]:49152"));
         assert!(policy.is_allowed("http://lanpipe-a4f2.local:49152"));
 
         assert!(!policy.is_allowed("https://127.0.0.1:49152"));

@@ -78,29 +78,28 @@ pub async fn require_auth_middleware(
         return AppError::Unauthorized("Valid session cookie required.".to_owned()).into_response();
     };
 
-    ctx.lifecycle.touch_activity();
     request.extensions_mut().insert(AuthenticatedPeer(peer));
     next.run(request).await
 }
 
+pub async fn touch_activity_middleware(
+    State(ctx): State<AuthMiddlewareState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    ctx.lifecycle.touch_activity();
+    next.run(request).await
+}
+
 /// Enforces `lanpipe_sid` cookie auth on reverse-proxy listeners (`SEC-5`), returning static
-/// HTML when `Accept` includes `text/html` and JSON `UNAUTHORIZED` otherwise.
+/// HTML when `Accept` includes `text/html` (with non-zero quality) and JSON `UNAUTHORIZED` otherwise.
 pub async fn require_proxy_auth_middleware(
     State(ctx): State<AuthMiddlewareState>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let Some(peer) = ctx.auth.verify_cookie_headers(request.headers()) else {
-        let wants_html = request
-            .headers()
-            .get_all(header::ACCEPT)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .any(|v| {
-                v.split(',')
-                    .map(|part| part.split(';').next().unwrap_or("").trim())
-                    .any(|mime| mime.eq_ignore_ascii_case("text/html"))
-            });
+        let wants_html = accepts_html(request.headers());
         let mut response = if wants_html {
             unauthorized_html_response(
                 "Scan the QR code shown in the host terminal to join this session.",
@@ -112,9 +111,37 @@ pub async fn require_proxy_auth_middleware(
         return response;
     };
 
-    ctx.lifecycle.touch_activity();
     request.extensions_mut().insert(AuthenticatedPeer(peer));
     next.run(request).await
+}
+
+fn accepts_html(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',').any(|entry| {
+                let mut parts = entry.split(';');
+                let mime = parts.next().unwrap_or("").trim();
+                if !mime.eq_ignore_ascii_case("text/html") {
+                    return false;
+                }
+                for param in parts {
+                    if let Some((k, val)) = param.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("q")
+                        && val
+                            .trim()
+                            .parse::<f32>()
+                            .ok()
+                            .is_none_or(|q| !q.is_finite() || q <= 0.0 || q > 1.0)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+        })
 }
 
 pub async fn validate_origin_middleware(
@@ -122,8 +149,15 @@ pub async fn validate_origin_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(origin_hdr) = request.headers().get(header::ORIGIN) {
-        let Ok(origin_str) = origin_hdr.to_str() else {
+    let mut origin_iter = request.headers().get_all(header::ORIGIN).iter();
+    if let Some(first_origin) = origin_iter.next() {
+        if origin_iter.next().is_some() {
+            return AppError::ForbiddenOrigin(
+                "Multiple Origin headers are not permitted.".to_owned(),
+            )
+            .into_response();
+        }
+        let Ok(origin_str) = first_origin.to_str() else {
             return AppError::ForbiddenOrigin("Malformed Origin header.".to_owned())
                 .into_response();
         };
@@ -138,21 +172,27 @@ pub async fn validate_origin_middleware(
 
     let is_ws_upgrade = request
         .headers()
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+        .get_all(header::UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("websocket"));
 
-    if (is_mutating_method(request.method()) || is_ws_upgrade)
-        && request
-            .headers()
-            .get("sec-fetch-site")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
-    {
-        return AppError::ForbiddenOrigin(
-            "Cross-site request blocked by Fetch Metadata policy.".to_owned(),
-        )
-        .into_response();
+    if is_mutating_method(request.method()) || is_ws_upgrade {
+        for raw_site in request.headers().get_all("sec-fetch-site") {
+            let Ok(site) = raw_site.to_str() else {
+                return AppError::ForbiddenOrigin("Malformed Sec-Fetch-Site header.".to_owned())
+                    .into_response();
+            };
+            let trimmed = site.trim();
+            if !trimmed.eq_ignore_ascii_case("same-origin") && !trimmed.eq_ignore_ascii_case("none")
+            {
+                return AppError::ForbiddenOrigin(
+                    "Cross-origin request blocked by Fetch Metadata policy.".to_owned(),
+                )
+                .into_response();
+            }
+        }
     }
 
     next.run(request).await
@@ -174,8 +214,38 @@ pub async fn enforce_read_only_middleware(
 }
 
 fn is_mutating_method(method: &Method) -> bool {
-    matches!(
-        *method,
-        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    )
+    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    use super::accepts_html;
+
+    #[test]
+    fn accepts_html_handles_q_zero_nan_and_multiple_headers() {
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+        assert!(accepts_html(&h));
+
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html;q=0, */*;q=0.8"),
+        );
+        assert!(!accepts_html(&h));
+
+        h.insert(header::ACCEPT, HeaderValue::from_static("text/html;q=NaN"));
+        assert!(!accepts_html(&h));
+
+        h.insert(header::ACCEPT, HeaderValue::from_static("text/html;q=abc"));
+        assert!(!accepts_html(&h));
+
+        h.insert(header::ACCEPT, HeaderValue::from_static("text/html;q=1.5"));
+        assert!(!accepts_html(&h));
+
+        h.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        h.append(header::ACCEPT, HeaderValue::from_static("TEXT/HTML; Q=0.5"));
+        assert!(accepts_html(&h));
+    }
 }

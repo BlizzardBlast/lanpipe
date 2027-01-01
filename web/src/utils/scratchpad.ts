@@ -24,7 +24,9 @@ export function appendBoundedScratchItem(
     next.length - dropCount > 1 &&
     (next.length - dropCount > maxItems || totalBytes > maxTotalBytes)
   ) {
-    totalBytes -= utf8ByteLength(next[dropCount].text);
+    const oldest = next[dropCount];
+    if (!oldest) break;
+    totalBytes -= utf8ByteLength(oldest.text);
     dropCount += 1;
   }
   return dropCount > 0 ? next.slice(dropCount) : next;

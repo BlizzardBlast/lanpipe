@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ReceivedFileRecord, SharedResource } from "../api/client";
 import type { TusUploadItem, TusUploadSnapshot } from "../api/tus";
+import { FileIcon, FolderIcon } from "../components/Icons";
 import { UploadQueueSection } from "../components/UploadQueueSection";
 import {
   collectSynchronouslyFromDrop,
@@ -28,39 +29,6 @@ interface FilesViewProps {
   onClearFinished: () => void;
 }
 
-function FileIcon() {
-  return (
-    <svg
-      width="20"
-      height="20"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="2"
-      aria-hidden="true"
-    >
-      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-      <polyline points="14 2 14 8 20 8" />
-    </svg>
-  );
-}
-
-function FolderIcon() {
-  return (
-    <svg
-      width="20"
-      height="20"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="2"
-      aria-hidden="true"
-    >
-      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-    </svg>
-  );
-}
-
 export function FilesView({
   shared,
   received,
@@ -83,22 +51,38 @@ export function FilesView({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const filePickerRef = useRef<HTMLInputElement | null>(null);
   const folderPickerRef = useRef<HTMLInputElement | null>(null);
-  const showFolderPicker = supportsDirectoryPicker();
+  const mountedRef = useRef(true);
+  const closedRef = useRef(sessionClosed);
+  const showFolderPicker = useMemo(() => supportsDirectoryPicker(), []);
 
   useEffect(() => {
-    if (received.length === 0) return;
+    closedRef.current = sessionClosed;
+    if (sessionClosed) {
+      setDragOver(false);
+    }
+  }, [sessionClosed]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const hasReceived = received.length > 0;
+  useEffect(() => {
+    if (!hasReceived) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
-  }, [received.length]);
+  }, [hasReceived]);
 
   function enqueueFileList(fileList: FileList | null) {
     if (!fileList || fileList.length === 0 || sessionClosed) return;
     const items: TusUploadItem[] = Array.from(fileList).map((file) => {
-      const withRel = file as File & { webkitRelativePath?: string };
       const rel =
-        withRel.webkitRelativePath && withRel.webkitRelativePath.length > 0
-          ? withRel.webkitRelativePath
+        file.webkitRelativePath && file.webkitRelativePath.length > 0
+          ? file.webkitRelativePath
           : file.name;
       return { file, relativePath: rel };
     });
@@ -112,19 +96,24 @@ export function FilesView({
 
     const { entries, fallbackFiles } = collectSynchronouslyFromDrop(e.dataTransfer);
     if (entries.length > 0) {
+      const shouldContinue = () => mountedRef.current && !closedRef.current;
       const items: TusUploadItem[] = [];
       for (const entry of entries) {
+        if (!shouldContinue()) break;
         try {
-          items.push(...(await walkEntry(entry, "")));
+          items.push(...(await walkEntry(entry, "", shouldContinue)));
         } catch {
           // Skip unreadable dropped entry without aborting the remaining batch
         }
       }
-      onEnqueue(items);
+      if (items.length > 0 && shouldContinue()) {
+        onEnqueue(items);
+      }
+      // Always return when `entries` was populated so empty folders never fall through to pseudo-Files.
       return;
     }
 
-    if (fallbackFiles.length > 0) {
+    if (fallbackFiles.length > 0 && mountedRef.current && !closedRef.current) {
       onEnqueue(fallbackFiles.map((file) => ({ file, relativePath: file.name })));
     }
   }
@@ -140,7 +129,7 @@ export function FilesView({
       {canSend && (
         <section aria-label="Shared files" class="view-section">
           <h2 class="section-title">Shared Files</h2>
-          {loading ? (
+          {loading && shared.length === 0 ? (
             <div class="empty-state">Loading shared files…</div>
           ) : shared.length === 0 ? (
             <div class="empty-state">No files shared in this session.</div>
@@ -149,7 +138,9 @@ export function FilesView({
               {shared.map((item) => {
                 const isDir = item.kind === "directory";
                 const subtitle = isDir
-                  ? `Folder · ${item.item_count ?? 0} ${item.item_count === 1 ? "item" : "items"}`
+                  ? item.item_count === undefined
+                    ? "Folder"
+                    : `Folder · ${item.item_count.toLocaleString()} ${item.item_count === 1 ? "item" : "items"}`
                   : `${formatBytes(item.size ?? 0)} · ${item.mime}`;
                 const href = `/api/files/${encodeURIComponent(item.id)}`;
                 return (
@@ -201,8 +192,8 @@ export function FilesView({
             </span>
           </div>
 
-          <section
-            aria-label="File drop zone"
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone wraps accessible file picker buttons */}
+          <div
             class={`dropzone ${dragOver ? "drag-over" : ""}`}
             onDragOver={(e) => {
               e.preventDefault();
@@ -217,10 +208,12 @@ export function FilesView({
           >
             <input
               ref={filePickerRef}
+              data-testid="file-upload-input"
               type="file"
               multiple
+              tabIndex={-1}
+              aria-hidden="true"
               class="sr-only"
-              aria-label="Select files to upload"
               disabled={sessionClosed}
               onChange={(e) => {
                 enqueueFileList(e.currentTarget.files);
@@ -232,8 +225,9 @@ export function FilesView({
                 ref={folderPickerRef}
                 type="file"
                 multiple
+                tabIndex={-1}
+                aria-hidden="true"
                 class="sr-only"
-                aria-label="Select folder to upload"
                 disabled={sessionClosed}
                 {...({ webkitdirectory: "" } as Record<string, string>)}
                 onChange={(e) => {
@@ -265,7 +259,7 @@ export function FilesView({
                 </button>
               )}
             </div>
-          </section>
+          </div>
 
           <UploadQueueSection
             uploads={uploads}
@@ -282,45 +276,48 @@ export function FilesView({
         <section aria-label="Recently received files">
           <h2 class="section-title">Recently Received</h2>
           <div class="card-list">
-            {received.map((rec) => (
-              <div class="card file-row" key={rec.id ?? `${rec.rel_path}-${rec.completed_at}`}>
-                <div class="file-info">
-                  <span class="file-icon">
-                    <FileIcon />
-                  </span>
-                  <div class="file-meta">
-                    <div class="file-name">{rec.rel_path || rec.name}</div>
-                    <div class="file-sub">
-                      {formatBytes(rec.size)} · {rec.uploaded_by} ·{" "}
-                      {formatRelativeTime(rec.completed_at, nowMs)}
+            {received.map((rec) => {
+              const relTime = formatRelativeTime(rec.completed_at, nowMs);
+              return (
+                <div class="card file-row" key={rec.id ?? `${rec.rel_path}-${rec.completed_at}`}>
+                  <div class="file-info">
+                    <span class="file-icon">
+                      <FileIcon />
+                    </span>
+                    <div class="file-meta">
+                      <div class="file-name">{rec.rel_path || rec.name}</div>
+                      <div class="file-sub">
+                        {formatBytes(rec.size)} · {rec.uploaded_by}
+                        {relTime ? ` · ${relTime}` : ""}
+                      </div>
                     </div>
                   </div>
-                </div>
-                {rec.id ? (
-                  sessionClosed ? (
-                    <button
-                      type="button"
-                      class="btn btn-secondary"
-                      aria-label={`Download ${rec.name || rec.rel_path}`}
-                      disabled
-                    >
-                      Download
-                    </button>
+                  {rec.id ? (
+                    sessionClosed ? (
+                      <button
+                        type="button"
+                        class="btn btn-secondary"
+                        aria-label={`Download ${rec.name || rec.rel_path}`}
+                        disabled
+                      >
+                        Download
+                      </button>
+                    ) : (
+                      <a
+                        class="btn btn-secondary"
+                        href={`/api/files/${encodeURIComponent(rec.id)}`}
+                        download
+                        aria-label={`Download ${rec.name || rec.rel_path}`}
+                      >
+                        Download
+                      </a>
+                    )
                   ) : (
-                    <a
-                      class="btn btn-secondary"
-                      href={`/api/files/${encodeURIComponent(rec.id)}`}
-                      download
-                      aria-label={`Download ${rec.name || rec.rel_path}`}
-                    >
-                      Download
-                    </a>
-                  )
-                ) : (
-                  <span class="state-pill">Saved on host</span>
-                )}
-              </div>
-            ))}
+                    <span class="state-pill">Saved on host</span>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </section>
       )}

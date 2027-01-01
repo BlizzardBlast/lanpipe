@@ -14,7 +14,7 @@ use axum::extract::{DefaultBodyLimit, FromRef};
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, head, options, post};
+use axum::routing::{any, get, options, post};
 use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use tokio::task::JoinHandle;
@@ -23,7 +23,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::auth::middleware::{
     apply_security_headers, enforce_read_only_middleware, require_auth_middleware,
-    security_headers_middleware, validate_origin_middleware,
+    security_headers_middleware, touch_activity_middleware, validate_origin_middleware,
 };
 use crate::auth::{AuthMiddlewareState, OriginPolicy, ReadOnlyGuard};
 use crate::error::{AppError, panic_payload_detail};
@@ -32,6 +32,9 @@ use crate::state::AppState;
 use crate::transfer::{recv, tus};
 
 pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+pub const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 128;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     apply_global_layers(build_router_unwrapped(state))
@@ -48,7 +51,8 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
         .route("/", options(tus::tus_options).post(tus::tus_create))
         .route(
             "/{id}",
-            head(tus::tus_head)
+            options(tus::tus_options)
+                .head(tus::tus_head)
                 .patch(tus::tus_patch)
                 .delete(tus::tus_delete),
         )
@@ -58,19 +62,23 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
             HeaderValue::from_static(tus::TUS_VERSION),
         ));
 
-    let api_router = Router::new()
+    let mut api_router = Router::new()
         .route("/session", get(routes::get_session))
         .route("/files", get(routes::list_files))
-        .route(
-            "/files/{id}",
-            get(routes::download_file).head(routes::download_file),
-        )
+        .route("/files/{id}", get(routes::download_file))
         .route(
             "/receive",
             post(recv::receive_payload).layer(DefaultBodyLimit::disable()),
-        )
-        .nest("/uploads", uploads_router)
+        );
+    if state.uploads.is_some() {
+        api_router = api_router.nest("/uploads", uploads_router);
+    }
+    let api_router = api_router
         .fallback(routes::api_not_found)
+        .layer(middleware::from_fn_with_state(
+            auth_state.clone(),
+            touch_activity_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             read_only,
             enforce_read_only_middleware,
@@ -86,6 +94,10 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
 
     let ws_route = get(ws::ws_upgrade)
         .layer(middleware::from_fn_with_state(
+            auth_state.clone(),
+            touch_activity_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
             origin_policy,
             validate_origin_middleware,
         ))
@@ -96,10 +108,9 @@ pub fn build_router_unwrapped(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/healthz", get(routes::healthz))
-        .route("/join", get(routes::join))
+        .route("/join", any(routes::join))
         .route("/ws", ws_route)
         .nest("/api", api_router)
-        .route("/", get(assets::serve_spa_asset))
         .fallback(assets::serve_spa_asset)
         .with_state(state)
 }
@@ -125,6 +136,55 @@ pub fn bind_tcp_listener(bind_ip: IpAddr, port: u16) -> io::Result<(TcpListener,
     Ok((listener, local_addr))
 }
 
+/// Configures shared HTTP/1.1 header-read timeouts and HTTP/2 keepalive/stream caps
+/// across both workspace and reverse-proxy listeners without adding `hyper-util` as a direct dependency.
+macro_rules! configure_http_builder {
+    ($builder:expr) => {{
+        let builder = $builder;
+        builder
+            .http1()
+            .header_read_timeout($crate::server::HTTP_HEADER_READ_TIMEOUT);
+        builder
+            .http2()
+            .keep_alive_interval(Some($crate::server::HTTP2_KEEP_ALIVE_INTERVAL))
+            .keep_alive_timeout($crate::server::HTTP2_KEEP_ALIVE_TIMEOUT)
+            .max_concurrent_streams($crate::server::HTTP2_MAX_CONCURRENT_STREAMS);
+    }};
+}
+pub(crate) use configure_http_builder;
+
+pub(crate) fn spawn_axum_server(
+    listener: TcpListener,
+    router: Router,
+    handle: Handle<SocketAddr>,
+    tls: Option<RustlsConfig>,
+) -> io::Result<JoinHandle<io::Result<()>>> {
+    match tls {
+        Some(tls_config) => {
+            let mut server = axum_server::from_tcp_rustls(listener, tls_config)?
+                .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
+                .handle(handle);
+            configure_http_builder!(server.http_builder());
+            Ok(tokio::spawn(async move {
+                server
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+            }))
+        }
+        None => {
+            let mut server = axum_server::from_tcp(listener)?
+                .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
+                .handle(handle);
+            configure_http_builder!(server.http_builder());
+            Ok(tokio::spawn(async move {
+                server
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+            }))
+        }
+    }
+}
+
 pub fn spawn_workspace_server(
     listener: TcpListener,
     router: Router,
@@ -140,46 +200,14 @@ pub fn spawn_workspace_server_with_tls(
     tls: Option<RustlsConfig>,
 ) -> io::Result<(SocketAddr, JoinHandle<io::Result<()>>)> {
     let local_addr = listener.local_addr()?;
-    state.register_bound_port(local_addr.port());
+    let handle: Handle<SocketAddr> = Handle::new();
+    let task = spawn_axum_server(listener, router, handle.clone(), tls)?;
 
+    state.register_bound_port(local_addr.port());
+    state.lifecycle.register_server_handle(handle);
     if let Some(ref uploads) = state.uploads {
         uploads.spawn_eviction_task(&state.lifecycle);
     }
-
-    let handle: Handle<SocketAddr> = Handle::new();
-    state.lifecycle.register_server_handle(handle.clone());
-
-    let task = match tls {
-        Some(tls_config) => {
-            let mut server = axum_server::from_tcp_rustls(listener, tls_config)?
-                .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
-                .handle(handle);
-            server
-                .http_builder()
-                .http1()
-                .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
-            tokio::spawn(async move {
-                server
-                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                    .await
-            })
-        }
-        None => {
-            let mut server = axum_server::from_tcp(listener)?
-                .first_request_timeout(HTTP_HEADER_READ_TIMEOUT)
-                .handle(handle);
-            server
-                .http_builder()
-                .http1()
-                .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
-            tokio::spawn(async move {
-                server
-                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                    .await
-            })
-        }
-    };
-
     Ok((local_addr, task))
 }
 
@@ -201,10 +229,8 @@ pub async fn await_server_and_cleanup(
     state
         .lifecycle
         .initiate_shutdown(ShutdownReason::HostSignal);
-    state
-        .lifecycle
-        .drain_and_cleanup(state.config.drop_dir.as_deref())
-        .await;
+    let staging_dir = state.uploads.as_ref().map(|u| u.staging_dir());
+    state.lifecycle.drain_and_cleanup(staging_dir).await;
 
     outcome
 }

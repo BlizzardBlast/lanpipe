@@ -16,17 +16,12 @@ pub fn format_set_cookie(cookie_value: &str, tls: bool) -> String {
     }
 }
 
-#[must_use]
-pub fn extract_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
-    for pair in cookie_header.split(';') {
-        let trimmed = pair.trim();
-        if let Some((name, val)) = trimmed.split_once('=')
-            && name.trim() == target_name
-        {
-            return Some(val.trim());
-        }
-    }
-    None
+/// Yields every `lanpipe_sid` cookie value from a single `Cookie` header string.
+pub fn iter_cookie_values_in_str(cookie_header: &str) -> impl Iterator<Item = &str> {
+    cookie_header.split(';').filter_map(|pair| {
+        let (name, val) = pair.trim().split_once('=')?;
+        (name.trim() == COOKIE_NAME).then_some(val.trim())
+    })
 }
 
 /// Yields every `lanpipe_sid` cookie value across all `Cookie` headers
@@ -36,11 +31,7 @@ pub fn iter_session_cookie_values(headers: &HeaderMap) -> impl Iterator<Item = &
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|raw| raw.to_str().ok())
-        .flat_map(|hdr| hdr.split(';'))
-        .filter_map(|pair| {
-            let (name, val) = pair.trim().split_once('=')?;
-            (name.trim() == COOKIE_NAME).then_some(val.trim())
-        })
+        .flat_map(iter_cookie_values_in_str)
 }
 
 #[cfg(test)]

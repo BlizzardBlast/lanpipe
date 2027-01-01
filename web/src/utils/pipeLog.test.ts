@@ -43,11 +43,10 @@ describe("pipeLog bounded state and search utilities", () => {
     // Adding seq 4 evicts seq 1 and keeps total lines == 3.
     state = applyPipeChunk(state, [{ seq: 4, ts_ms: 103, text: "line four" }], 3);
     expect(state.lineCount).toBe(3);
-    expect(formatPlainLogExport(state.entries)).toBe("line two\nline three\nline four");
+    expect(formatPlainLogExport(state.entries)).toBe("line two\nline three\nline four\n");
 
-    state = applyPipeEof(state, 46);
+    state = applyPipeEof(state);
     expect(state.eof).toBe(true);
-    expect(state.totalFrames).toBe(46);
   });
 
   it("supports case-insensitive substring and regex search without throwing on invalid regex", () => {

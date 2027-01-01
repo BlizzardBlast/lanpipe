@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Gauge, List, ListItem, Paragraph, Wrap};
 
 use super::snapshot::{TuiSnapshot, format_human_bytes};
-use crate::net::diag::NO_CONNECTION_HINT;
+use crate::net::diag::{NO_CONNECTION_HINT, WSL2_NAT_WARNING};
 use crate::net::tty::sanitize_terminal_label;
 fn styled_block(title: impl Into<String>) -> Block<'static> {
     Block::default()
@@ -68,9 +68,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
         snap.shared_count, snap.received_count, snap.scratchpad_count
     )));
 
-    let header = Paragraph::new(Line::from(spans))
-        .block(styled_block("Session"))
-        .wrap(Wrap { trim: true });
+    let header = Paragraph::new(Line::from(spans)).block(styled_block("Session"));
     frame.render_widget(header, area);
 }
 
@@ -115,6 +113,14 @@ fn render_connect_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
     if let Some(ref mdns) = snap.mdns_url {
         meta_lines.push(Line::from(format!("mDNS: {mdns}")));
     }
+    if snap.show_wsl2_warning {
+        for warn_line in WSL2_NAT_WARNING.lines() {
+            meta_lines.push(Line::from(Span::styled(
+                warn_line,
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
     if snap.show_no_conn_hint {
         meta_lines.push(Line::from(Span::styled(
             NO_CONNECTION_HINT,
@@ -122,22 +128,21 @@ fn render_connect_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
         )));
     }
 
-    if snap.no_qr || snap.qr_lines.is_empty() {
+    if snap.no_qr || (snap.qr_lines.is_empty() && snap.qr_error.is_none()) {
         let meta = Paragraph::new(meta_lines).wrap(Wrap { trim: true });
         frame.render_widget(meta, inner);
         return;
     }
 
-    // Reserve exact height for metadata and keep the QR region strictly unwrapped (`CR-P2-001`).
-    let inner_width = usize::from(inner.width).max(1);
-    let estimated_meta_rows: usize = meta_lines
-        .iter()
-        .map(|line| {
-            let w = line.width().max(1);
-            w.div_ceil(inner_width)
-        })
-        .sum();
-    let meta_height = saturating_u16(estimated_meta_rows).min(inner.height);
+    // Reserve exact height for wrapped metadata lines so the QR region stays strictly unwrapped.
+    let meta_height = saturating_u16(
+        meta_lines
+            .iter()
+            .map(|l| estimate_wrapped_lines(l, usize::from(inner.width.max(1))))
+            .sum::<usize>(),
+    )
+    .min(inner.height);
+    let meta = Paragraph::new(meta_lines).wrap(Wrap { trim: true });
     let split = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -147,14 +152,25 @@ fn render_connect_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
         ])
         .split(inner);
 
-    let meta = Paragraph::new(meta_lines).wrap(Wrap { trim: true });
     frame.render_widget(meta, split[0]);
 
     let qr_area = split[2];
+    if let Some(ref err_msg) = snap.qr_error {
+        if qr_area.height > 0 {
+            let err_widget = Paragraph::new(Span::styled(
+                err_msg.as_str(),
+                Style::default().fg(Color::Yellow),
+            ))
+            .wrap(Wrap { trim: true });
+            frame.render_widget(err_widget, qr_area);
+        }
+        return;
+    }
+
     let qr_width = snap
         .qr_lines
         .iter()
-        .map(|line| line.chars().count())
+        .map(|line| Line::from(line.as_str()).width())
         .max()
         .unwrap_or(0);
     let qr_height = snap.qr_lines.len();
@@ -179,24 +195,73 @@ fn render_connect_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
     }
 }
 
+fn estimate_wrapped_lines(line: &Line<'_>, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    let mut saw_word = false;
+    for span in &line.spans {
+        for word in span.content.split_whitespace() {
+            saw_word = true;
+            // Measure terminal display width (handles CJK / full-width interface names).
+            let w = Line::from(word).width();
+            if col == 0 {
+                if w > width {
+                    rows += w.div_ceil(width).saturating_sub(1);
+                    col = if w % width == 0 { width } else { w % width };
+                } else {
+                    col = w;
+                }
+            } else if col + 1 + w <= width {
+                col += 1 + w;
+            } else {
+                rows += 1;
+                if w > width {
+                    rows += w.div_ceil(width).saturating_sub(1);
+                    col = if w % width == 0 { width } else { w % width };
+                } else {
+                    col = w;
+                }
+            }
+        }
+    }
+    if !saw_word { 1 } else { rows }
+}
+
 fn render_activity_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
-    let peer_height = if snap.peers.is_empty() {
+    let mut peer_height = if snap.peers.is_empty() {
         3
     } else {
         saturating_u16(snap.peers.len()).saturating_add(2).min(6)
     };
-    let upload_height = if snap.active_uploads.is_empty() {
+    let mut upload_height = if snap.active_uploads.is_empty() {
         3
     } else {
         saturating_u16(snap.active_uploads.len())
             .saturating_add(2)
             .min(8)
     };
-    let proxy_height = if snap.proxies.is_empty() {
+    let mut proxy_height = if snap.proxies.is_empty() {
         3
     } else {
         saturating_u16(snap.proxies.len()).saturating_add(2).min(7)
     };
+    // Ensure Recent Activity retains visible rows on compact/short terminals.
+    let min_activity_height = area.height.min(4);
+    let budget = area.height.saturating_sub(min_activity_height);
+    let mut used = peer_height
+        .saturating_add(upload_height)
+        .saturating_add(proxy_height);
+    if used > budget {
+        for h in [&mut proxy_height, &mut upload_height, &mut peer_height] {
+            while used > budget && *h > 3 {
+                *h -= 1;
+                used -= 1;
+            }
+        }
+    }
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -304,12 +369,12 @@ fn render_activity_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
                 } else {
                     (upload.committed_bytes as f64 / upload.total_bytes as f64).clamp(0.0, 1.0)
                 };
-                let pct = upload
-                    .committed_bytes
-                    .saturating_mul(100)
-                    .checked_div(upload.total_bytes)
-                    .unwrap_or(100)
-                    .min(100);
+                let pct = if upload.total_bytes == 0 {
+                    100u64
+                } else {
+                    ((u128::from(upload.committed_bytes) * 100) / u128::from(upload.total_bytes))
+                        .min(100) as u64
+                };
                 let safe_name = sanitize_terminal_label(&upload.name);
                 let gauge = Gauge::default()
                     .ratio(ratio)
@@ -340,31 +405,61 @@ fn render_activity_pane(frame: &mut Frame<'_>, area: Rect, snap: &TuiSnapshot) {
     }
 
     // Proxies
+    let max_proxy_rows = usize::from(sections[2].height.saturating_sub(2));
+    let format_proxy_item = |p: &crate::state::ProxyStatus| {
+        let (label, color) = if p.online {
+            ("ONLINE", Color::Green)
+        } else {
+            ("OFFLINE", Color::DarkGray)
+        };
+        let is_loopback = crate::cli::is_loopback_host(&p.upstream_host);
+        let target = if is_loopback {
+            format!(":{}", p.upstream_port)
+        } else {
+            crate::net::interfaces::format_host_port(
+                &sanitize_terminal_label(&p.upstream_host),
+                p.upstream_port,
+            )
+        };
+        ListItem::new(Line::from(vec![
+            Span::styled(format!("[{label}] "), Style::default().fg(color)),
+            Span::raw(format!(
+                "{}: :{} -> {target}",
+                sanitize_terminal_label(&p.name),
+                p.lan_port
+            )),
+        ]))
+    };
     let proxy_items: Vec<ListItem<'_>> = if snap.proxies.is_empty() {
         vec![ListItem::new(Span::styled(
             "No proxied localhost ports.",
             Style::default().fg(Color::DarkGray),
         ))]
+    } else if max_proxy_rows == 0 {
+        Vec::new()
+    } else if snap.proxies.len() > max_proxy_rows {
+        if max_proxy_rows == 1 {
+            vec![ListItem::new(Span::styled(
+                format!("{} proxies configured", snap.proxies.len()),
+                Style::default().fg(Color::DarkGray),
+            ))]
+        } else {
+            let visible = max_proxy_rows - 1;
+            let hidden = snap.proxies.len() - visible;
+            let mut items: Vec<ListItem<'_>> = snap
+                .proxies
+                .iter()
+                .take(visible)
+                .map(format_proxy_item)
+                .collect();
+            items.push(ListItem::new(Span::styled(
+                format!("… +{hidden} more"),
+                Style::default().fg(Color::DarkGray),
+            )));
+            items
+        }
     } else {
-        snap.proxies
-            .iter()
-            .map(|p| {
-                let (label, color) = if p.online {
-                    ("ONLINE", Color::Green)
-                } else {
-                    ("OFFLINE", Color::DarkGray)
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("[{label}] "), Style::default().fg(color)),
-                    Span::raw(format!(
-                        "{}: :{} -> :{}",
-                        sanitize_terminal_label(&p.name),
-                        p.lan_port,
-                        p.upstream_port
-                    )),
-                ]))
-            })
-            .collect()
+        snap.proxies.iter().map(format_proxy_item).collect()
     };
     let proxy_list =
         List::new(proxy_items).block(styled_block(format!("Proxies ({})", snap.proxies.len())));
@@ -449,7 +544,8 @@ mod tests {
             can_cycle_nic: true,
             join_url: "https://192.168.1.42:49152/join?t=tok".to_owned(),
             mdns_url: Some("https://lanpipe-a4f2.local:49152".to_owned()),
-            qr_lines: vec!["███ ███".to_owned(), "█ ███ █".to_owned()],
+            qr_lines: vec!["███ ███".to_owned(), "█ ███ █".to_owned()].into(),
+            qr_error: None,
             no_qr: false,
             ttl_remaining: Some("14m 59s".to_owned()),
             peers: vec![PeerInfo {
@@ -483,6 +579,7 @@ mod tests {
             ],
             recent_events: vec!["note +1 from iPhone Safari".to_owned()],
             show_no_conn_hint: false,
+            show_wsl2_warning: false,
         }
     }
 
@@ -521,7 +618,7 @@ mod tests {
     #[test]
     fn narrow_viewport_replaces_oversized_qr_with_fallback_and_tiny_does_not_panic() {
         let mut snap = sample_snapshot();
-        snap.qr_lines = vec!["▀▄".repeat(30); 12];
+        snap.qr_lines = vec!["▀▄".repeat(30); 12].into();
 
         let narrow_backend = TestBackend::new(60, 26);
         let mut narrow = Terminal::new(narrow_backend).unwrap();

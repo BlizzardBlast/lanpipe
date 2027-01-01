@@ -72,6 +72,7 @@ pub async fn tus_options(State(state): State<Arc<AppState>>) -> Result<Response,
     let hdrs = resp.headers_mut();
     insert_static_header(hdrs, HEADER_TUS_VERSION, TUS_VERSION);
     insert_static_header(hdrs, HEADER_TUS_EXTENSION, TUS_EXTENSIONS);
+    hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(max_val) = HeaderValue::from_str(&uploads.remaining_quota_bytes().to_string()) {
         hdrs.insert(HeaderName::from_static(HEADER_TUS_MAX_SIZE), max_val);
     }
@@ -95,17 +96,26 @@ pub async fn tus_create(
     }
 
     let upload_length = parse_u64_header(&headers, HEADER_UPLOAD_LENGTH)?;
-    let raw_rel_path = extract_target_path_from_metadata(&headers)?;
+    let raw_metadata = collect_upload_metadata_header(&headers)?;
+    let raw_rel_path = extract_target_path_from_metadata(raw_metadata.as_deref())?;
     let rel_path = sanitize_relative_path(&raw_rel_path)?;
     verify_no_symlink_escape(uploads.canonical_drop_root(), &rel_path).await?;
 
     if state.config.on_conflict == ConflictPolicy::Reject {
         let candidate = uploads.canonical_drop_root().join(rel_path.as_path());
-        if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-            return Err(AppError::ConflictPolicyReject(format!(
-                "File '{}' already exists and conflict policy is set to reject.",
-                rel_path.as_str()
-            )));
+        match tokio::fs::symlink_metadata(&candidate).await {
+            Ok(_) => {
+                return Err(AppError::ConflictPolicyReject(format!(
+                    "File '{}' already exists and conflict policy is set to reject.",
+                    rel_path.as_str()
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(AppError::Internal(format!(
+                    "failed to inspect destination metadata: {err}"
+                )));
+            }
         }
     } else if state.config.on_conflict == ConflictPolicy::Overwrite {
         let candidate = uploads.canonical_drop_root().join(rel_path.as_path());
@@ -144,6 +154,10 @@ pub async fn tus_create(
     let upload_id = generate_upload_id()?;
     let staging_path = uploads.staging_dir().join(format!("{upload_id}.part"));
 
+    // Build response headers before creating the staging file or committing state.
+    let mut resp = StatusCode::CREATED.into_response();
+    set_create_headers(resp.headers_mut(), &upload_id, upload_length == 0)?;
+
     let file = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -153,33 +167,48 @@ pub async fn tus_create(
     drop(file);
 
     let session = Arc::new(UploadSession::new(
-        upload_id.clone(),
+        upload_id,
         rel_path,
         upload_length,
         staging_path.clone(),
+        raw_metadata,
+        uploads.started_at(),
     ));
     uploads.touch_session(&session);
 
     state.lifecycle.touch_activity();
 
     if upload_length == 0 {
-        let _transfer_guard = state.lifecycle.begin_transfer();
-        if let Err(err) = finalize_upload(&state, uploads, &session, &peer.peer_label).await {
+        let transfer_guard = state.lifecycle.begin_transfer();
+        let finalize_state = Arc::clone(&state);
+        let finalize_uploads = Arc::clone(uploads);
+        let finalize_session = Arc::clone(&session);
+        let finalize_peer = peer.peer_label.clone();
+        let result = state
+            .lifecycle
+            .tracker()
+            .spawn(async move {
+                let _transfer_guard = transfer_guard;
+                finalize_upload(
+                    &finalize_state,
+                    &finalize_uploads,
+                    &finalize_session,
+                    &finalize_peer,
+                )
+                .await
+            })
+            .await
+            .map_err(|err| AppError::Internal(format!("upload finalize task panicked: {err}")))?;
+        if let Err(err) = result {
             remove_staging_file_quietly(&staging_path).await;
             return Err(err);
         }
         reservation_guard.commit();
-
-        let mut resp = StatusCode::CREATED.into_response();
-        set_create_headers(resp.headers_mut(), &upload_id, true)?;
         return Ok(resp);
     }
 
     uploads.insert_session(session);
     reservation_guard.commit();
-
-    let mut resp = StatusCode::CREATED.into_response();
-    set_create_headers(resp.headers_mut(), &upload_id, false)?;
     Ok(resp)
 }
 
@@ -211,6 +240,11 @@ pub async fn tus_head(
     let hdrs = resp.headers_mut();
     insert_u64_header(hdrs, HEADER_UPLOAD_OFFSET, offset)?;
     insert_u64_header(hdrs, HEADER_UPLOAD_LENGTH, session.total_length)?;
+    if let Some(ref meta) = session.raw_metadata
+        && let Ok(meta_val) = HeaderValue::from_str(meta)
+    {
+        hdrs.insert(HeaderName::from_static(HEADER_UPLOAD_METADATA), meta_val);
+    }
     hdrs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
 }
@@ -240,7 +274,13 @@ pub async fn tus_patch(
         return Err(AppError::NotFound("Upload session not found.".to_owned()));
     };
 
-    let _write_guard = session.write_lock.lock().await;
+    // Acquire transfer permit BEFORE `session.write_lock` so saturated permits never
+    // block `DELETE /api/uploads/{id}` or expired-session eviction.
+    let permit = Arc::clone(&state.transfer_permits)
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::Internal("transfer semaphore closed".to_owned()))?;
+    let write_guard = Arc::clone(&session.write_lock).lock_owned().await;
     if !uploads.contains_session(&id) {
         return Err(AppError::NotFound("Upload session not found.".to_owned()));
     }
@@ -256,10 +296,8 @@ pub async fn tus_patch(
         let cl_str = cl_val
             .to_str()
             .map_err(|_| AppError::BadRequest("Invalid Content-Length header.".to_owned()))?;
-        let cl: u64 = cl_str
-            .trim()
-            .parse()
-            .map_err(|_| AppError::BadRequest("Invalid Content-Length header.".to_owned()))?;
+        let cl = parse_ascii_digits_u64(cl_str.trim())
+            .ok_or_else(|| AppError::BadRequest("Invalid Content-Length header.".to_owned()))?;
         if current_offset
             .checked_add(cl)
             .is_none_or(|end| end > session.total_length)
@@ -270,11 +308,7 @@ pub async fn tus_patch(
         }
     }
 
-    let _permit = Arc::clone(&state.transfer_permits)
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::Internal("transfer semaphore closed".to_owned()))?;
-    let _transfer_guard = state.lifecycle.begin_transfer();
+    let transfer_guard = state.lifecycle.begin_transfer();
 
     let mut file = OpenOptions::new()
         .write(true)
@@ -288,7 +322,8 @@ pub async fn tus_patch(
 
     let mut pending: Vec<u8> = Vec::with_capacity(UPLOAD_WRITE_BUFFER_SIZE);
     let mut data_stream = body.into_data_stream();
-    let mut last_progress_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let mut last_progress_emit: Option<Instant> = None;
+    let mut last_payload_at = Instant::now();
     let display_name = sanitize_terminal_label(session.target_rel_path.as_str());
 
     async fn flush_pending(
@@ -310,8 +345,18 @@ pub async fn tus_patch(
     }
 
     loop {
+        let remaining_stall = state
+            .config
+            .body_read_timeout
+            .saturating_sub(last_payload_at.elapsed());
+        if remaining_stall.is_zero() {
+            drop(file);
+            return Err(AppError::RequestTimeout(
+                "Upload body stalled; resume via HEAD.".to_owned(),
+            ));
+        }
         let next_item = if pending.is_empty() {
-            match tokio::time::timeout(state.config.body_read_timeout, data_stream.next()).await {
+            match tokio::time::timeout(remaining_stall, data_stream.next()).await {
                 Ok(item) => item,
                 Err(_) => {
                     drop(file);
@@ -321,7 +366,8 @@ pub async fn tus_patch(
                 }
             }
         } else {
-            match tokio::time::timeout(UPLOAD_FLUSH_IDLE_TIMEOUT, data_stream.next()).await {
+            let wait = UPLOAD_FLUSH_IDLE_TIMEOUT.min(remaining_stall);
+            match tokio::time::timeout(wait, data_stream.next()).await {
                 Ok(item) => item,
                 Err(_) => {
                     if let Err(err) = flush_pending(
@@ -365,6 +411,7 @@ pub async fn tus_patch(
         if chunk.is_empty() {
             continue;
         }
+        last_payload_at = Instant::now();
 
         let Some(total_after_chunk) = current_offset
             .checked_add(pending.len() as u64)
@@ -428,9 +475,9 @@ pub async fn tus_patch(
 
         if !state.config.quiet
             && !crate::tui::is_tui_active()
-            && last_progress_emit.elapsed() >= PROGRESS_EMIT_INTERVAL
+            && last_progress_emit.is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL)
         {
-            last_progress_emit = Instant::now();
+            last_progress_emit = Some(Instant::now());
             emit_upload_progress_stderr(
                 &display_name,
                 current_offset.saturating_add(pending.len() as u64),
@@ -464,13 +511,38 @@ pub async fn tus_patch(
         // Close handle before atomic rename (mandatory on Windows).
         drop(file);
 
-        finalize_upload(&state, uploads, &session, &peer.peer_label).await?;
+        // Run finalization in a tracked non-cancellable task holding `permit`, `write_guard`,
+        // and `transfer_guard` so a client disconnect mid-rename cannot release concurrency
+        // limits early or race DELETE/shutdown.
+        let finalize_state = Arc::clone(&state);
+        let finalize_uploads = Arc::clone(uploads);
+        let finalize_session = Arc::clone(&session);
+        let finalize_peer = peer.peer_label.clone();
+        state
+            .lifecycle
+            .tracker()
+            .spawn(async move {
+                let _permit = permit;
+                let _write_guard = write_guard;
+                let _transfer_guard = transfer_guard;
+                finalize_upload(
+                    &finalize_state,
+                    &finalize_uploads,
+                    &finalize_session,
+                    &finalize_peer,
+                )
+                .await
+            })
+            .await
+            .map_err(|err| AppError::Internal(format!("upload finalize task panicked: {err}")))??;
     } else {
         drop(file);
     }
 
     let mut resp = StatusCode::NO_CONTENT.into_response();
     insert_u64_header(resp.headers_mut(), HEADER_UPLOAD_OFFSET, current_offset)?;
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
 }
 
@@ -495,11 +567,15 @@ pub async fn tus_delete(
     };
 
     let _write_guard = session.write_lock.lock().await;
-    if uploads.discard_session(&session).await {
-        state.lifecycle.touch_activity();
+    if !uploads.discard_session(&session).await {
+        return Err(AppError::NotFound("Upload session not found.".to_owned()));
     }
+    state.lifecycle.touch_activity();
 
-    Ok(StatusCode::NO_CONTENT.into_response())
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn finalize_upload(
@@ -569,9 +645,12 @@ async fn finalize_upload_inner(
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned());
 
+    let canonical_final = tokio::fs::canonicalize(&final_path)
+        .await
+        .unwrap_or_else(|_| final_path.clone());
     let received_id = state
         .resources
-        .register_received_file(final_path.clone(), name.clone(), session.total_length)
+        .register_received_file(canonical_final, name.clone(), session.total_length)
         .ok();
 
     let record = ReceivedFileRecord {
@@ -585,6 +664,12 @@ async fn finalize_upload_inner(
 
     {
         let mut received = state.received_files.write();
+        if state.config.on_conflict == ConflictPolicy::Overwrite {
+            #[cfg(any(windows, target_os = "macos"))]
+            received.retain(|r| !r.rel_path.eq_ignore_ascii_case(&record.rel_path));
+            #[cfg(not(any(windows, target_os = "macos")))]
+            received.retain(|r| r.rel_path != record.rel_path);
+        }
         push_received_file_bounded(&mut received, record.clone(), MAX_RECEIVED_FILE_RECORDS);
     }
     let _ = state
@@ -623,10 +708,11 @@ pub fn push_received_file_bounded(
 }
 
 fn check_tus_resumable(headers: &HeaderMap) -> Result<(), Response> {
-    let valid = headers
-        .get(HEADER_TUS_RESUMABLE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == TUS_VERSION);
+    let mut iter = headers.get_all(HEADER_TUS_RESUMABLE).iter();
+    let valid = match (iter.next(), iter.next()) {
+        (Some(first), None) => first.to_str().is_ok_and(|v| v.trim() == TUS_VERSION),
+        _ => false,
+    };
     if valid {
         return Ok(());
     }
@@ -657,15 +743,45 @@ fn validate_patch_content_type(headers: &HeaderMap) -> Result<(), AppError> {
     Ok(())
 }
 
+fn parse_ascii_digits_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn collect_upload_metadata_header(headers: &HeaderMap) -> Result<Option<String>, AppError> {
+    let mut values = Vec::new();
+    for val in headers.get_all(HEADER_UPLOAD_METADATA) {
+        let s = val.to_str().map_err(|_| {
+            AppError::BadRequest("Upload-Metadata header must be valid ASCII.".to_owned())
+        })?;
+        values.push(s);
+    }
+    if values.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(values.join(",")))
+    }
+}
+
 fn parse_u64_header(headers: &HeaderMap, name: &str) -> Result<u64, AppError> {
-    let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) else {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
         return Err(AppError::BadRequest(format!(
             "Missing required header '{name}'."
         )));
     };
-    raw.trim()
-        .parse::<u64>()
-        .map_err(|_| AppError::BadRequest(format!("Invalid integer in header '{name}'.")))
+    if iter.next().is_some() {
+        return Err(AppError::BadRequest(format!(
+            "Duplicate header '{name}' is not permitted."
+        )));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| AppError::BadRequest(format!("Invalid integer in header '{name}'.")))?;
+    parse_ascii_digits_u64(raw.trim())
+        .ok_or_else(|| AppError::BadRequest(format!("Invalid integer in header '{name}'.")))
 }
 
 /// Parses `tus` v1.0.0 `Upload-Metadata` (`key <b64>,key2 <b64>`).
@@ -678,14 +794,15 @@ pub fn parse_upload_metadata(raw: &str) -> Result<HashMap<String, String>, AppEr
         }
         let mut parts = trimmed.splitn(2, ' ');
         let key = parts.next().unwrap_or("").trim();
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii() && !c.is_ascii_whitespace() && c != ',')
-        {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_graphic() && c != ',') {
             return Err(AppError::BadRequest(
                 "Malformed key in Upload-Metadata header.".to_owned(),
             ));
+        }
+        if map.contains_key(key) {
+            return Err(AppError::BadRequest(format!(
+                "Duplicate key '{key}' in Upload-Metadata header."
+            )));
         }
 
         let value = match parts.next() {
@@ -706,11 +823,8 @@ pub fn parse_upload_metadata(raw: &str) -> Result<HashMap<String, String>, AppEr
     Ok(map)
 }
 
-fn extract_target_path_from_metadata(headers: &HeaderMap) -> Result<String, AppError> {
-    let Some(raw) = headers
-        .get(HEADER_UPLOAD_METADATA)
-        .and_then(|v| v.to_str().ok())
-    else {
+fn extract_target_path_from_metadata(raw_opt: Option<&str>) -> Result<String, AppError> {
+    let Some(raw) = raw_opt else {
         return Err(AppError::BadPath(
             "Missing Upload-Metadata header (filename or relativePath required).".to_owned(),
         ));
@@ -751,6 +865,7 @@ fn set_create_headers(
     let loc_val = HeaderValue::from_str(&location)
         .map_err(|err| AppError::Internal(format!("invalid Location header: {err}")))?;
     headers.insert(header::LOCATION, loc_val);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     insert_static_header(headers, HEADER_UPLOAD_OFFSET, "0");
     if finalized {
         insert_static_header(headers, HEADER_LANPIPE_FINALIZED, "true");
@@ -776,7 +891,7 @@ fn insert_u64_header(
     Ok(())
 }
 
-fn map_io_write_error(context: &str, err: io::Error) -> AppError {
+pub(crate) fn map_io_write_error(context: &str, err: io::Error) -> AppError {
     if is_disk_full_error(&err) {
         AppError::InsufficientStorage(format!("{context}: insufficient disk space."))
     } else {
@@ -788,15 +903,25 @@ fn is_disk_full_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::StorageFull {
         return true;
     }
-    // Unix ENOSPC = 28; Windows ERROR_DISK_FULL = 112.
-    matches!(err.raw_os_error(), Some(28 | 112))
+    if let Some(raw) = err.raw_os_error() {
+        #[cfg(target_os = "linux")]
+        return matches!(raw, 28 | 122); // ENOSPC, EDQUOT
+        #[cfg(target_os = "macos")]
+        return matches!(raw, 28 | 69); // ENOSPC, EDQUOT
+        #[cfg(windows)]
+        return matches!(raw, 39 | 112); // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        return raw == 28;
+    }
+    false
 }
 
 fn emit_upload_progress_stderr(name: &str, committed: u64, total: u64) {
-    let pct = committed
-        .saturating_mul(100)
-        .checked_div(total)
-        .unwrap_or(100);
+    let pct = if total == 0 {
+        100u64
+    } else {
+        ((u128::from(committed) * 100) / u128::from(total)).min(100) as u64
+    };
     write_stderr_line(&format!(
         "Uploading {name}: {pct}% ({committed}/{total} bytes)"
     ));

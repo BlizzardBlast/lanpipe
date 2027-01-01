@@ -17,7 +17,7 @@
 | **HTTP Endpoint & WebSocket Event Consistency** | **PASS** | All REST routes (`/join`, `/healthz`, `/api/session`, `/api/files`, `/api/uploads`, `/api/receive`, `/ws`) and WS event tags align identically across Architecture, API Spec, and Frontend UX Spec. |
 | **Unfinished Stubs / Placeholders (`TODO`/`TBD`/`FIXME`)** | **PASS (0 found)** | Zero unfinished placeholders across all files. |
 | **Internal Markdown Links** | **PASS (0 broken)** | Every relative link in `README.md` and `docs/` resolves cleanly. |
-| **2026 Crate Ecosystem Compatibility** | **PASS** | Core crates verified (`axum 0.8`, `axum-server 0.9`, `axum-reverse-proxy 2.4`, `clap 4.6`, `if-addrs 0.16`, `mdns-sd 0.22`, `async_zip 0.0.19`, `rcgen 0.14`, `qr2term 0.3`, `rust-embed 8`); MSRV aligned to Rust `1.88` / Edition 2024. |
+| **2026 Crate Ecosystem Compatibility** | **PASS** | Core crates verified (`axum 0.8`, `axum-server 0.9`, `axum-reverse-proxy 3`, `clap 4.6`, `if-addrs 0.16`, `mdns-sd 0.23`, `async_zip 0.0.19`, `rcgen 0.14`, `qr2term 0.3`, `rust-embed 8`); MSRV aligned to Rust `1.88` / Edition 2024. |
 
 ---
 

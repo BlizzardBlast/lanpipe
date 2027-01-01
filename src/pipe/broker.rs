@@ -48,6 +48,14 @@ impl PipeHub {
         frame
     }
 
+    pub fn push_truncated_line(&self, text: String) -> SharedPipeFrame {
+        let ts_ms = current_unix_timestamp_ms();
+        let mut buf = self.buffer.write();
+        let frame = buf.push_truncated(text, ts_ms);
+        let _ = self.tx.send(PipeEvent::Frame(frame.clone()));
+        frame
+    }
+
     pub fn mark_eof(&self) {
         let mut buf = self.buffer.write();
         if let Some(total_frames) = buf.mark_eof() {
@@ -196,7 +204,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let cancel = lifecycle.cancel_token();
-    let max_line_cap = hub.max_bytes();
+    let max_line_cap = hub.max_bytes().min(64 * 1024);
 
     // Intentionally spawned outside `TaskTracker` so a silent/open upstream stdin pipe
     // never blocks graceful shutdown; `cancel_token` exits the select loop immediately.
@@ -204,6 +212,7 @@ where
         let mut chunk = [0u8; STDIN_READ_CHUNK_BYTES];
         let mut pending: Vec<u8> = Vec::with_capacity(STDIN_READ_CHUNK_BYTES);
         let mut discarding_until_newline = false;
+        let mut saw_trailing_cr = false;
         let mut flush_deadline: Option<Instant> = None;
 
         loop {
@@ -213,7 +222,7 @@ where
                     break;
                 }
                 () = wait_deadline(flush_deadline) => {
-                    flush_partial_utf8(&mut pending, &hub);
+                    flush_partial_utf8(&mut pending, &mut saw_trailing_cr, &hub);
                     flush_deadline = if pending.is_empty() {
                         None
                     } else {
@@ -223,7 +232,7 @@ where
                 read_res = reader.read(&mut chunk) => {
                     match read_res {
                         Ok(0) => {
-                            if !pending.is_empty() && !discarding_until_newline {
+                            if !pending.is_empty() && !discarding_until_newline && pending != b"\r" {
                                 emit_line_bytes(&pending, &hub);
                             }
                             hub.mark_eof();
@@ -235,6 +244,7 @@ where
                                 &chunk[..n],
                                 &mut pending,
                                 &mut discarding_until_newline,
+                                &mut saw_trailing_cr,
                                 max_line_cap,
                                 &hub,
                             );
@@ -246,7 +256,7 @@ where
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "pipe reader I/O error");
-                            if !pending.is_empty() && !discarding_until_newline {
+                            if !pending.is_empty() && !discarding_until_newline && pending != b"\r" {
                                 emit_line_bytes(&pending, &hub);
                             }
                             hub.mark_eof();
@@ -270,16 +280,27 @@ fn process_chunk(
     bytes: &[u8],
     pending: &mut Vec<u8>,
     discarding_until_newline: &mut bool,
+    saw_trailing_cr: &mut bool,
     max_line_cap: usize,
     hub: &PipeHub,
 ) {
     let mut rest = bytes;
+    if *saw_trailing_cr {
+        *saw_trailing_cr = false;
+        if let Some(after_lf) = rest.strip_prefix(b"\n") {
+            rest = after_lf;
+            if rest.is_empty() {
+                return;
+            }
+        }
+    }
     while !rest.is_empty() {
         if *discarding_until_newline {
             match rest.iter().position(|&b| b == b'\n') {
                 Some(nl_idx) => {
                     *discarding_until_newline = false;
                     rest = &rest[nl_idx + 1..];
+                    continue;
                 }
                 None => return,
             }
@@ -294,14 +315,21 @@ fn process_chunk(
             }
 
             if pending.is_empty() {
-                emit_line_bytes(segment, hub);
+                if segment.len() > max_line_cap {
+                    let safe_cut = floor_utf8_prefix(segment, max_line_cap);
+                    let oversized = String::from_utf8_lossy(&segment[..safe_cut]).into_owned();
+                    hub.push_truncated_line(oversized);
+                } else {
+                    emit_line_bytes(segment, hub);
+                }
             } else {
                 let remaining_cap = max_line_cap.saturating_sub(pending.len());
                 if segment.len() > remaining_cap {
-                    pending.extend_from_slice(&segment[..remaining_cap]);
-                    let mut oversized = String::from_utf8_lossy(pending).into_owned();
-                    oversized.push('!');
-                    hub.push_line(oversized);
+                    let safe_cut = floor_utf8_prefix(segment, remaining_cap);
+                    pending.extend_from_slice(&segment[..safe_cut]);
+                    trim_trailing_incomplete_utf8(pending);
+                    let oversized = String::from_utf8_lossy(pending).into_owned();
+                    hub.push_truncated_line(oversized);
                     clear_pending(pending);
                 } else {
                     pending.extend_from_slice(segment);
@@ -313,11 +341,11 @@ fn process_chunk(
         } else {
             let available = max_line_cap.saturating_sub(pending.len());
             if rest.len() > available {
-                pending.extend_from_slice(&rest[..available]);
-                let mut oversized = String::from_utf8_lossy(pending).into_owned();
-                // Ensure `PipeRingBuffer` observes len > max_bytes so `… [truncated]` is appended.
-                oversized.push('!');
-                hub.push_line(oversized);
+                let safe_cut = floor_utf8_prefix(rest, available);
+                pending.extend_from_slice(&rest[..safe_cut]);
+                trim_trailing_incomplete_utf8(pending);
+                let oversized = String::from_utf8_lossy(pending).into_owned();
+                hub.push_truncated_line(oversized);
                 clear_pending(pending);
                 *discarding_until_newline = true;
             } else {
@@ -326,6 +354,28 @@ fn process_chunk(
             return;
         }
     }
+}
+
+fn trim_trailing_incomplete_utf8(pending: &mut Vec<u8>) {
+    if let Some(split_at) = trailing_incomplete_utf8_start(pending) {
+        pending.truncate(split_at);
+    }
+}
+
+fn floor_utf8_prefix(bytes: &[u8], max_len: usize) -> usize {
+    let mut end = max_len.min(bytes.len());
+    // Back off only if `end` splits a multi-byte UTF-8 sequence (at most 3 continuation bytes).
+    if end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+        let mut back = 0usize;
+        while end > 0 && back < 3 && (bytes[end - 1] & 0xC0) == 0x80 {
+            end -= 1;
+            back += 1;
+        }
+        if end > 0 && (bytes[end - 1] & 0xC0) == 0xC0 {
+            end -= 1;
+        }
+    }
+    end
 }
 
 fn clear_pending(pending: &mut Vec<u8>) {
@@ -341,36 +391,63 @@ fn emit_line_bytes(raw: &[u8], hub: &PipeHub) {
     hub.push_line(text);
 }
 
-fn flush_partial_utf8(pending: &mut Vec<u8>, hub: &PipeHub) {
+/// Returns the byte index where a trailing incomplete UTF-8 sequence begins, if any.
+fn trailing_incomplete_utf8_start(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.len();
+    let max_back = len.min(4);
+    for back in 1..=max_back {
+        let idx = len - back;
+        let b = bytes[idx];
+        if (b & 0x80) == 0 {
+            return None;
+        }
+        if (b & 0xC0) == 0x80 {
+            continue;
+        }
+        let expected_len = if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            return None;
+        };
+        return (back < expected_len).then_some(idx);
+    }
+    None
+}
+
+fn flush_partial_utf8(pending: &mut Vec<u8>, saw_trailing_cr: &mut bool, hub: &PipeHub) {
     if pending.is_empty() {
         return;
     }
 
-    match std::str::from_utf8(pending) {
-        Ok(valid) => {
-            hub.push_line(valid.to_owned());
-            clear_pending(pending);
+    if let Some(split_at) = trailing_incomplete_utf8_start(pending) {
+        if split_at > 0 {
+            let prefix = String::from_utf8_lossy(&pending[..split_at]).into_owned();
+            hub.push_line(prefix);
+            pending.drain(..split_at);
+            return;
         }
-        Err(err) if err.error_len().is_none() => {
-            let valid_up_to = err.valid_up_to();
-            if valid_up_to > 0 {
-                // Only valid UTF-8 prefix is emitted; trailing 1..3 incomplete bytes wait for next chunk.
-                let prefix = String::from_utf8_lossy(&pending[..valid_up_to]).into_owned();
-                hub.push_line(prefix);
-                pending.drain(..valid_up_to);
-            } else {
-                // Only incomplete bytes remained across the full flush interval; emit lossy to avoid stalling.
-                let lossy = String::from_utf8_lossy(pending).into_owned();
-                hub.push_line(lossy);
-                clear_pending(pending);
-            }
-        }
-        Err(_) => {
-            let lossy = String::from_utf8_lossy(pending).into_owned();
-            hub.push_line(lossy);
-            clear_pending(pending);
+        // Only incomplete bytes remained across the full flush interval; emit lossy to avoid stalling.
+        let lossy = String::from_utf8_lossy(pending).into_owned();
+        hub.push_line(lossy);
+        clear_pending(pending);
+        return;
+    }
+
+    if pending.last() == Some(&b'\r') {
+        pending.pop();
+        *saw_trailing_cr = true;
+        if pending.is_empty() {
+            return;
         }
     }
+
+    let text = String::from_utf8_lossy(pending).into_owned();
+    hub.push_line(text);
+    clear_pending(pending);
 }
 
 #[cfg(test)]
@@ -607,5 +684,74 @@ mod tests {
         assert!(backlog.eof);
         assert_eq!(backlog.frames.len(), 1);
         assert_eq!(backlog.frames[0].text, "after eintr");
+    }
+
+    #[test]
+    fn oversized_multibyte_utf8_line_emits_truncation_marker_not_bang() {
+        let hub = PipeHub::new(4, 32);
+        let mut pending = Vec::new();
+        let mut discarding = false;
+        let mut saw_trailing_cr = false;
+        // 30 ASCII bytes + 3-byte UTF-8 char '✓' crosses cap=32 mid-rune.
+        let mut input = vec![b'a'; 30];
+        input.extend_from_slice("✓tail\n".as_bytes());
+        process_chunk(
+            &input,
+            &mut pending,
+            &mut discarding,
+            &mut saw_trailing_cr,
+            32,
+            &hub,
+        );
+
+        let (backlog, _) = hub.subscribe_with_backlog();
+        assert_eq!(backlog.frames.len(), 1);
+        let text = &backlog.frames[0].text;
+        assert!(
+            text.ends_with(crate::pipe::TRUNCATED_SUFFIX),
+            "expected truncation marker, got: {text:?}"
+        );
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(!text.ends_with('!'));
+    }
+
+    #[test]
+    fn multichunk_truncation_strips_dangling_incomplete_utf8_lead_bytes() {
+        let hub = PipeHub::new(4, 32);
+        let mut pending = Vec::new();
+        let mut discarding = false;
+        let mut saw_trailing_cr = false;
+        let rocket = "🚀".as_bytes(); // 4-byte UTF-8
+
+        // First chunk leaves 30 ASCII bytes + first 2 bytes of '🚀' inside pending (len == 32 == cap).
+        let mut chunk1 = vec![b'b'; 30];
+        chunk1.extend_from_slice(&rocket[..2]);
+        process_chunk(
+            &chunk1,
+            &mut pending,
+            &mut discarding,
+            &mut saw_trailing_cr,
+            32,
+            &hub,
+        );
+
+        // Second chunk overflows remaining_cap == 0 without newline.
+        process_chunk(
+            &rocket[2..],
+            &mut pending,
+            &mut discarding,
+            &mut saw_trailing_cr,
+            32,
+            &hub,
+        );
+
+        let (backlog, _) = hub.subscribe_with_backlog();
+        assert_eq!(backlog.frames.len(), 1);
+        let text = &backlog.frames[0].text;
+        assert!(text.ends_with(crate::pipe::TRUNCATED_SUFFIX));
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "expected no replacement char from dangling lead bytes, got: {text:?}"
+        );
     }
 }

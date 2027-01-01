@@ -1,4 +1,3 @@
-use std::io::{self, Write};
 use std::time::Duration;
 
 use crate::auth::AuthService;
@@ -19,59 +18,32 @@ pub fn is_wsl2_nat(proc_version: &str, candidates: &[InterfaceCandidate]) -> boo
         return false;
     }
 
-    if candidates.is_empty() {
+    let lan_candidates: Vec<&InterfaceCandidate> = candidates
+        .iter()
+        .filter(|c| c.score > 0 && !c.is_p2p)
+        .collect();
+    if lan_candidates.is_empty() {
         return false;
     }
 
-    let has_non_172_private = candidates.iter().any(|c| {
-        let [a, _, _, _] = c.ip.octets();
-        a == 192 || a == 10
-    });
-    if has_non_172_private {
-        return false;
-    }
-
-    candidates.iter().all(|c| {
+    lan_candidates.iter().all(|c| {
         let [a, b, _, _] = c.ip.octets();
         a == 172 && (16..=31).contains(&b)
     })
 }
 
-pub fn emit_wsl2_warning_if_needed<W: Write>(
-    writer: &mut W,
-    proc_version: Option<&str>,
-    candidates: &[InterfaceCandidate],
-    quiet: bool,
-) -> io::Result<bool> {
-    if quiet {
-        return Ok(false);
-    }
-    let Some(version) = proc_version else {
-        return Ok(false);
-    };
-    if is_wsl2_nat(version, candidates) {
-        writeln!(writer, "{WSL2_NAT_WARNING}")?;
-        writer.flush()?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-pub async fn check_wsl2_warning_stderr(candidates: &[InterfaceCandidate], quiet: bool) {
-    if quiet {
-        return;
-    }
+pub async fn detect_wsl2_nat(candidates: &[InterfaceCandidate]) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let proc_version = tokio::fs::read_to_string("/proc/version").await.ok();
-        let stderr = io::stderr();
-        let mut handle = stderr.lock();
-        let _ =
-            emit_wsl2_warning_if_needed(&mut handle, proc_version.as_deref(), candidates, quiet);
+        match tokio::fs::read_to_string("/proc/version").await {
+            Ok(version) => is_wsl2_nat(&version, candidates),
+            Err(_) => false,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = candidates;
+        false
     }
 }
 
@@ -90,8 +62,7 @@ pub fn spawn_no_connection_watchdog(
             () = cancel.cancelled() => {}
             () = tokio::time::sleep(NO_CONNECTION_HINT_DELAY) => {
                 if !auth.has_any_peer_connected() {
-                    write_stderr_line("");
-                    write_stderr_line(NO_CONNECTION_HINT);
+                    write_stderr_line(&format!("\n{NO_CONNECTION_HINT}"));
                 }
             }
         }
@@ -105,7 +76,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_wsl2_nat_and_emits_warning_to_writer() {
+    fn detects_wsl2_nat() {
         let wsl_proc = "Linux version 5.15.153.1-microsoft-standard-WSL2 (root@build)";
         let nat_candidates = vec![InterfaceCandidate {
             name: "eth0".to_owned(),
@@ -114,21 +85,6 @@ mod tests {
             score: 165,
         }];
         assert!(is_wsl2_nat(wsl_proc, &nat_candidates));
-
-        let mut buf = Vec::new();
-        let emitted =
-            emit_wsl2_warning_if_needed(&mut buf, Some(wsl_proc), &nat_candidates, false).unwrap();
-        assert!(emitted);
-        let msg = String::from_utf8(buf).unwrap();
-        assert!(msg.contains("networkingMode=mirrored"));
-
-        // Suppressed when quiet
-        let mut quiet_buf = Vec::new();
-        let emitted_quiet =
-            emit_wsl2_warning_if_needed(&mut quiet_buf, Some(wsl_proc), &nat_candidates, true)
-                .unwrap();
-        assert!(!emitted_quiet);
-        assert!(quiet_buf.is_empty());
     }
 
     #[test]

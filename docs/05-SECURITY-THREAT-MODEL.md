@@ -42,8 +42,8 @@
 |---|---|---|
 | **Session Capability Token** | 32 random bytes (`rand::rngs::OsRng`) -> 43-char Base64URL (no padding) | Generated once per process startup; held strictly in memory; never written to disk or debug logs. |
 | **Cookie Signing Key** | Separate 32 random bytes (`OsRng`) -> HMAC-SHA256 (`hmac` + `sha2`) | Cookie value format: `<peer_id>.<issued_unix>.<b64url(HMAC(key, peer_id || "." || issued_unix))>`. Verified using `subtle::ConstantTimeEq`. |
-| **Opaque `ResourceId` / `UploadId`** | 16 random bytes (`OsRng`) -> Base62 / Hex | Unguessable; carries zero path information. |
-| **Ephemeral TLS (`--tls`)** | ECDSA P-256 self-signed X.509 via `rcgen` v0.14 | Subject Alternative Names (SANs) include all detected LAN IPv4 addresses, `127.0.0.1`, and `.local` hostname (if `--mdns` active). Valid for `24 hours`. |
+| **Opaque `ResourceId` / `UploadId`** | Unbiased rejection-sampled `OsRng` -> `r_`/`d_` + 16 Base62 chars (`~95.3` bits) / 16 random bytes hex | Unguessable; carries zero path information. |
+| **Ephemeral TLS (`--tls`)** | ECDSA P-256 self-signed X.509 via `rcgen` v0.14 | Subject Alternative Names (SANs) include detected LAN IPv4/IPv6 addresses, `127.0.0.1`, `::1`, `localhost`, and `.local` hostname (if `--mdns` active). Valid for `24 hours` with a `5-minute` `not_before` clock-skew buffer. |
 
 ---
 
@@ -58,20 +58,18 @@ Every uploaded `relativePath` MUST pass ALL checks before staging or finalizatio
 5. For each segment:
    * Reject if length `> 255` bytes.
    * On all platforms, reject Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive, with or without extension) and trailing spaces/dots for cross-platform safety.
-6. Walk each existing ancestor directory inside `canonical_drop_root`: confirm via `tokio::fs::symlink_metadata` that NO intermediate component is a symlink, and confirm `canonicalize(existing_ancestor).starts_with(&canonical_drop_root)`.
-7. During ZIP streaming (`transfer/zip_stream.rs`), skip any symlink entry whose `canonicalize()` target does not start with the registered directory's canonical root (and never follow directory symlinks to prevent symlink cycles).
-
----
+6. Walk each existing ancestor directory inside `canonical_drop_root`: confirm via `tokio::fs::symlink_metadata` that NO intermediate component is a symlink or Windows NTFS directory junction (`FileType::is_symlink()`, which detects both Windows symlinks and NTFS mount points without false-positiving on cloud placeholder folders), and confirm `canonicalize(existing_ancestor).starts_with(&canonical_drop_root)`.
+7. During ZIP streaming (`transfer/zip_stream.rs`), skip any symlink or NTFS junction entry whose `canonicalize()` target does not start with the registered directory's canonical root (and never follow directory symlinks/junctions to prevent cycles).
 
 ### Additional Segment Rules
 * Windows reserved device names are matched after trimming trailing spaces from the pre-dot stem (`CON .txt` is rejected) and include `CONIN$`, `CONOUT$`, and superscript `COM¹..³` / `LPT¹..³`.
 * On Windows hosts, `: < > " | ? *` are rejected with `400 BAD_PATH` before staging instead of failing later at rename time.
 
-## 4a. Resource Exhaustion & Abuse Hardening
+## 5. Resource Exhaustion & Abuse Hardening
 * **Stalled upload bodies:** `tus` `PATCH` returns `408 REQUEST_TIMEOUT` when no body bytes arrive for `60 s`, releasing the transfer permit, session write lock, and `--idle` activity guard. `lanpipe recv` is deliberately exempt: it is single-claim, holds one permit, and may legitimately stream from slow producers; it remains bounded by `--ttl` and host Ctrl+C.
 * **WebSocket fan-out:** At most `64` concurrent `/ws` connections per session (`429 TOO_MANY_REQUESTS` beyond that), bounding per-connection backlog clones.
 * **Join brute-force noise:** Per-IP `/join` failure throttle (`10` failures / `60 s`, `4096` tracked IPs).
-* **Fetch Metadata:** Cross-site mutating requests and `/ws` upgrades (`Sec-Fetch-Site: cross-site`) are rejected even when `Origin` is absent.
+* **Fetch Metadata:** Cross-site and same-site mutating requests and `/ws` upgrades (`Sec-Fetch-Site: cross-site` or `same-site`) are rejected with `403 FORBIDDEN_ORIGIN` even when `Origin` is absent.
 * **Untrusted dropped files:** Downloads of received files (`d_` IDs) always use `Content-Type: application/octet-stream` with `Content-Disposition: attachment` and `nosniff`.
 * **Panic isolation:** Panic payloads are logged to host `stderr` only; clients receive the generic `INTERNAL_ERROR` message.
 * **TLS key hygiene:** The ephemeral `--tls` private key PEM is held in `Zeroizing<Vec<u8>>` and redacted from `Debug` output.
@@ -81,7 +79,7 @@ Every uploaded `relativePath` MUST pass ALL checks before staging or finalizatio
 * **HMAC key zeroization:** The session cookie HMAC-SHA256 signing key is stored directly in `Zeroizing<[u8; 32]>` and wiped on drop; `PeerStore` mutates atomically under a single write lock.
 * **Proxy read-only boundary:** `--read-only` restricts lanpipe's own mutation APIs; it intentionally does not apply to proxied `--proxy` apps, whose upstream dev servers own their mutation semantics.
 
-## 5. HTTP Security Response Headers
+## 6. HTTP Security Response Headers
 
 Every Workspace Server response (excluding transparently proxied responses from user dev servers on Proxy Listeners) MUST include:
 

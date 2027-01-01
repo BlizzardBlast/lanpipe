@@ -83,7 +83,7 @@ This document records the irreversible or high-impact architectural decisions fo
 ## ADR-008: `axum-server` + `rustls` + `axum-reverse-proxy` Stack
 * **Status:** Accepted
 * **Context:** `axum::serve` lacks built-in TLS, granular connection-level drain handles, and live connection controls needed for multi-listener graceful teardown (`Workspace` + `N` Proxy listeners) and `--tls`.
-* **Decision:** Use `axum` v0.8 for routing/extractors, `axum-server` v0.9 (`tls-rustls`) for TCP/TLS accept loops and bounded graceful shutdown handles, `rcgen` v0.14 for ephemeral `--tls` certificates, and `axum-reverse-proxy` v2.4 for RFC 9110 HTTP + WebSocket proxying.
+* **Decision:** Use `axum` v0.8 for routing/extractors, `axum-server` v0.9 (`tls-rustls`) for TCP/TLS accept loops and bounded graceful shutdown handles, `rcgen` v0.14 for ephemeral `--tls` certificates, and `axum-reverse-proxy` v3 for RFC 9110 HTTP + WebSocket proxying.
 * **Consequences:**
   * (+) 100% pure-Rust TLS (no system OpenSSL dependency, easier cross-compilation and static Linux binaries).
   * (+) Shared `axum_server::Handle` cleanly coordinates 5-second bounded drain across all listeners.
